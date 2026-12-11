@@ -37,6 +37,7 @@ import sys
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 import libsql
 
@@ -81,7 +82,15 @@ CREATE TABLE titles_staging (
     backdrop_path TEXT,
     average_rating REAL,
     num_votes INTEGER,
-    ott_released_in_india INTEGER
+    ott_released_in_india INTEGER,
+    tmdb_rating REAL,
+    tmdb_vote_count INTEGER,
+    tagline TEXT,
+    cast_names TEXT,        -- JSON array, top ~5 billed cast
+    directors TEXT,         -- JSON array -- movie directors, or series creators
+    trailer_key TEXT,       -- YouTube video key, nullable
+    number_of_seasons INTEGER,   -- series only, NULL for movies
+    number_of_episodes INTEGER   -- series only, NULL for movies
 );
 """
 
@@ -132,7 +141,11 @@ def fetch_all_candidates(media_type, language):
 
 def enrich(args):
     tmdb_id, media_type, language = args
-    append = "external_ids,release_dates" if media_type == "movie" else "external_ids"
+    # credits + videos cost nothing extra -- same single call via
+    # append_to_response, just a longer comma list.
+    append = "external_ids,credits,videos"
+    if media_type == "movie":
+        append += ",release_dates"
     try:
         data = tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": append})
         return data, media_type, language
@@ -175,6 +188,31 @@ def load_imdb_ratings():
     return ratings
 
 
+def extract_cast_names(details, limit=5):
+    cast = (details.get("credits") or {}).get("cast") or []
+    names = [c["name"] for c in cast[:limit] if c.get("name")]
+    return json.dumps(names) if names else None
+
+
+def extract_directors(details, media_type):
+    if media_type == "movie":
+        crew = (details.get("credits") or {}).get("crew") or []
+        names = [
+            c["name"] for c in crew if c.get("job") == "Director" and c.get("name")
+        ]
+    else:
+        names = [c["name"] for c in details.get("created_by", []) if c.get("name")]
+    return json.dumps(names) if names else None
+
+
+def extract_trailer_key(details):
+    videos = (details.get("videos") or {}).get("results") or []
+    for v in videos:
+        if v.get("site") == "YouTube" and v.get("type") == "Trailer":
+            return v.get("key")
+    return None
+
+
 def build_row(details, media_type, language, ratings):
     imdb_id = (details.get("external_ids") or {}).get("imdb_id")
     if not imdb_id:
@@ -201,6 +239,14 @@ def build_row(details, media_type, language, ratings):
         rating[0] if rating else None,
         rating[1] if rating else None,
         int(is_ott_released_in_india(details)) if media_type == "movie" else 0,
+        details.get("vote_average"),
+        details.get("vote_count"),
+        details.get("tagline") or None,
+        extract_cast_names(details),
+        extract_directors(details, media_type),
+        extract_trailer_key(details),
+        details.get("number_of_seasons") if media_type != "movie" else None,
+        details.get("number_of_episodes") if media_type != "movie" else None,
     )
 
 
@@ -245,7 +291,8 @@ def main():
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
     con.executemany(
-        "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
+        "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        rows,
     )
     # Atomic swap: build fully into the staging table above (the slow
     # part), then drop the old live table and rename staging over it in
@@ -256,6 +303,57 @@ def main():
     con.execute(
         "CREATE INDEX IF NOT EXISTS idx_titles_query ON titles(title_type, language, release_date)"
     )
+
+    # votes_history accumulates across days (never dropped/replaced like
+    # titles) -- the addon's Trending catalog needs it to compute real
+    # vote velocity (today's count vs ~7 days ago), which release-date age
+    # alone can't capture: an old film suddenly resurging in interest
+    # would otherwise be invisible to a release-date-based "trending".
+    #
+    # snapshot_date is stored as an INTEGER day-ordinal (Python's
+    # date.toordinal(), a plain monotonic day count) rather than an ISO
+    # text string -- smaller per-row storage and faster range comparisons
+    # than comparing date strings. WITHOUT ROWID: this table is a pure
+    # composite-key lookup with no need for SQLite's implicit rowid, so
+    # skipping it stores rows directly in the primary-key b-tree instead
+    # of a separate rowid index -- more compact at the row counts this
+    # grows to (titles x retention days).
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS votes_history (
+            tconst TEXT,
+            snapshot_date INTEGER,
+            num_votes INTEGER,
+            tmdb_vote_count INTEGER,
+            PRIMARY KEY (tconst, snapshot_date)
+        ) WITHOUT ROWID
+        """
+    )
+    # Retention cleanup scans by snapshot_date, not tconst (the primary
+    # key's leading column) -- a secondary index keeps that a range scan
+    # instead of a full table scan as this grows to ~titles x 30 days.
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_votes_history_date ON votes_history(snapshot_date)"
+    )
+
+    today_ordinal = date.today().toordinal()
+    # Keep a title's snapshot if it has *either* an IMDb or a TMDB vote
+    # count -- a title missing one shouldn't be dropped from history
+    # entirely just because the other source hasn't caught up yet.
+    con.executemany(
+        "INSERT OR REPLACE INTO votes_history VALUES (?, ?, ?, ?)",
+        [
+            (r[0], today_ordinal, r[13], r[16])
+            for r in rows
+            if r[13] is not None or r[16] is not None
+        ],
+    )
+    # Retention: 30 days of history, plus a small buffer so a missed/late
+    # run doesn't leave a gap with nothing to compare against for the
+    # addon's 7-day trending lookback.
+    retention_cutoff = today_ordinal - 33
+    con.execute("DELETE FROM votes_history WHERE snapshot_date < ?", [retention_cutoff])
+
     con.commit()
     con.close()
     print("Done.")
