@@ -55,6 +55,11 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 LANGUAGES = ("ml", "ta", "hi")
 MEDIA_TYPES = ("movie", "tv")
 CONCURRENT_BATCH_SIZE = 8
+# TODO(production): set CANDIDATE_CAP_PER_COMBO=0 (no cap -- full superset)
+# via the workflow_dispatch input once the pipeline's validated. Small by
+# default so the first test runs (discover->enrich->ratings join->Turso
+# write) take minutes, not hours.
+CANDIDATE_CAP_PER_COMBO = int(os.environ.get("CANDIDATE_CAP_PER_COMBO", "10")) or None
 IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
 RATINGS_CACHE_PATH = os.path.join(
     os.path.dirname(__file__), "..", ".imdb_ratings_cache.tsv.gz"
@@ -115,6 +120,8 @@ def fetch_all_candidates(media_type, language):
         if not batch:
             break
         results.extend(batch)
+        if CANDIDATE_CAP_PER_COMBO and len(results) >= CANDIDATE_CAP_PER_COMBO:
+            return results[:CANDIDATE_CAP_PER_COMBO]
         total_pages = data.get("total_pages", page)
         if page >= total_pages:
             break

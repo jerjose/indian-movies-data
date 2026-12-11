@@ -3,7 +3,12 @@ name: Update Indian Titles Database
 on:
   schedule:
     - cron: "0 2 * * *"  # 2:00 AM UTC daily, buffer past IMDb's observed ~00:30 UTC refresh
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      candidate_cap:
+        description: "Per (type,language) candidate cap; 0 = no cap (full superset)"
+        required: false
+        default: "10"
 
 jobs:
   update:
@@ -23,4 +28,7 @@ jobs:
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          # scheduled (cron) runs have no input -> defaults to "0" (no cap,
+          # full superset); manual workflow_dispatch runs can override
+          CANDIDATE_CAP_PER_COMBO: ${{ github.event.inputs.candidate_cap || '0' }}
         run: python3 scripts/ingest.py
