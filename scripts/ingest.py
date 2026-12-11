@@ -29,6 +29,9 @@ per request, so it pulls everything TMDB has for each (type, language)
 combination.
 """
 
+import csv
+import gzip
+import io
 import json
 import os
 import random
@@ -36,6 +39,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
@@ -56,15 +60,12 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 LANGUAGES = ("ml", "ta", "hi")
 MEDIA_TYPES = ("movie", "tv")
 CONCURRENT_BATCH_SIZE = 8
-# TODO(production): set CANDIDATE_CAP_PER_COMBO=0 (no cap -- full superset)
-# via the workflow_dispatch input once the pipeline's validated. Small by
-# default so the first test runs (discover->enrich->ratings join->Turso
-# write) take minutes, not hours.
+# The scheduled GitHub Actions workflow always sets this explicitly (0 =
+# no cap, full superset, for the daily cron; a workflow_dispatch input can
+# override for a cheap test run). The "10" here is only a safety default
+# for running this script locally without setting the env var at all.
 CANDIDATE_CAP_PER_COMBO = int(os.environ.get("CANDIDATE_CAP_PER_COMBO", "10")) or None
 IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
-RATINGS_CACHE_PATH = os.path.join(
-    os.path.dirname(__file__), "..", ".imdb_ratings_cache.tsv.gz"
-)
 
 SCHEMA = """
 CREATE TABLE titles_staging (
@@ -154,8 +155,7 @@ def enrich(args):
         return None, media_type, language
 
 
-def is_ott_released_in_india(details):
-    today = time.strftime("%Y-%m-%d")
+def is_ott_released_in_india(details, today):
     for country in (details.get("release_dates") or {}).get("results", []):
         if country.get("iso_3166_1") != "IN":
             continue
@@ -168,23 +168,17 @@ def is_ott_released_in_india(details):
     return False
 
 
-def download_imdb_ratings():
-    data = curl_get(IMDB_RATINGS_URL, binary=True)
-    tmp_path = RATINGS_CACHE_PATH + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(data)
-    os.replace(tmp_path, RATINGS_CACHE_PATH)
-
-
-def load_imdb_ratings():
-    import csv
-    import gzip
-
+def fetch_imdb_ratings():
+    # Decompressed and parsed directly from the downloaded bytes -- no
+    # disk round-trip. There's no cross-run caching here (ratings are
+    # re-fetched fresh every run by design), so writing to disk and
+    # immediately reading it back in the same run was pure overhead.
+    compressed = curl_get(IMDB_RATINGS_URL, binary=True)
+    text = gzip.decompress(compressed).decode("utf-8")
     ratings = {}
-    with gzip.open(RATINGS_CACHE_PATH, "rt", encoding="utf-8") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        for row in reader:
-            ratings[row["tconst"]] = (float(row["averageRating"]), int(row["numVotes"]))
+    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
+    for row in reader:
+        ratings[row["tconst"]] = (float(row["averageRating"]), int(row["numVotes"]))
     return ratings
 
 
@@ -213,7 +207,42 @@ def extract_trailer_key(details):
     return None
 
 
-def build_row(details, media_type, language, ratings):
+# Named fields instead of a plain tuple -- main() needs num_votes and
+# tmdb_vote_count again later (for votes_history), and reaching back into
+# a 23-element positional tuple by raw index (r[13], r[16]) would silently
+# break if this tuple's field order ever changed. Same column order as
+# SCHEMA/the INSERT statement below, but now with names to anchor it.
+TitleRow = namedtuple(
+    "TitleRow",
+    [
+        "tconst",
+        "title_type",
+        "language",
+        "name",
+        "original_name",
+        "release_date",
+        "runtime_minutes",
+        "genres",
+        "is_adult",
+        "overview",
+        "poster_path",
+        "backdrop_path",
+        "average_rating",
+        "num_votes",
+        "ott_released_in_india",
+        "tmdb_rating",
+        "tmdb_vote_count",
+        "tagline",
+        "cast_names",
+        "directors",
+        "trailer_key",
+        "number_of_seasons",
+        "number_of_episodes",
+    ],
+)
+
+
+def build_row(details, media_type, language, ratings, today):
     imdb_id = (details.get("external_ids") or {}).get("imdb_id")
     if not imdb_id:
         return None
@@ -223,30 +252,38 @@ def build_row(details, media_type, language, ratings):
         episode_runtimes = details.get("episode_run_time") or []
         runtime = episode_runtimes[0] if episode_runtimes else None
     release_date = details.get("release_date") or details.get("first_air_date") or None
-    return (
-        imdb_id,
-        "movie" if media_type == "movie" else "series",
-        language,
-        details.get("title") or details.get("name"),
-        details.get("original_title") or details.get("original_name"),
-        release_date,
-        runtime,
-        json.dumps([g["name"] for g in details.get("genres", [])]),
-        int(bool(details.get("adult", False))),
-        details.get("overview") or None,
-        details.get("poster_path"),
-        details.get("backdrop_path"),
-        rating[0] if rating else None,
-        rating[1] if rating else None,
-        int(is_ott_released_in_india(details)) if media_type == "movie" else 0,
-        details.get("vote_average"),
-        details.get("vote_count"),
-        details.get("tagline") or None,
-        extract_cast_names(details),
-        extract_directors(details, media_type),
-        extract_trailer_key(details),
-        details.get("number_of_seasons") if media_type != "movie" else None,
-        details.get("number_of_episodes") if media_type != "movie" else None,
+    return TitleRow(
+        tconst=imdb_id,
+        title_type="movie" if media_type == "movie" else "series",
+        language=language,
+        name=details.get("title") or details.get("name"),
+        original_name=details.get("original_title") or details.get("original_name"),
+        release_date=release_date,
+        runtime_minutes=runtime,
+        genres=json.dumps([g["name"] for g in details.get("genres", [])]),
+        is_adult=int(bool(details.get("adult", False))),
+        overview=details.get("overview") or None,
+        poster_path=details.get("poster_path"),
+        backdrop_path=details.get("backdrop_path"),
+        average_rating=rating[0] if rating else None,
+        num_votes=rating[1] if rating else None,
+        ott_released_in_india=(
+            int(is_ott_released_in_india(details, today))
+            if media_type == "movie"
+            else 0
+        ),
+        tmdb_rating=details.get("vote_average"),
+        tmdb_vote_count=details.get("vote_count"),
+        tagline=details.get("tagline") or None,
+        cast_names=extract_cast_names(details),
+        directors=extract_directors(details, media_type),
+        trailer_key=extract_trailer_key(details),
+        number_of_seasons=details.get("number_of_seasons")
+        if media_type != "movie"
+        else None,
+        number_of_episodes=details.get("number_of_episodes")
+        if media_type != "movie"
+        else None,
     )
 
 
@@ -267,9 +304,12 @@ def main():
     print(f"Total unique candidates: {len(candidates)}", file=sys.stderr)
 
     print("Downloading IMDb ratings...", file=sys.stderr)
-    download_imdb_ratings()
-    ratings = load_imdb_ratings()
+    ratings = fetch_imdb_ratings()
     print(f"  loaded {len(ratings)} rated titles", file=sys.stderr)
+
+    # Computed once, not per movie candidate inside is_ott_released_in_india
+    # -- it's the same value (today's date) for the whole run.
+    today = time.strftime("%Y-%m-%d")
 
     print("Enriching (details + external_ids + release_dates)...", file=sys.stderr)
     rows = []
@@ -278,7 +318,7 @@ def main():
             pool.map(enrich, candidates)
         ):
             if details is not None:
-                row = build_row(details, media_type, language, ratings)
+                row = build_row(details, media_type, language, ratings, today)
                 if row:
                     rows.append(row)
             if (i + 1) % 500 == 0:
@@ -343,9 +383,9 @@ def main():
     con.executemany(
         "INSERT OR REPLACE INTO votes_history VALUES (?, ?, ?, ?)",
         [
-            (r[0], today_ordinal, r[13], r[16])
+            (r.tconst, today_ordinal, r.num_votes, r.tmdb_vote_count)
             for r in rows
-            if r[13] is not None or r[16] is not None
+            if r.num_votes is not None or r.tmdb_vote_count is not None
         ],
     )
     # Retention: 30 days of history, plus a small buffer so a missed/late
