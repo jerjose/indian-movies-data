@@ -290,22 +290,29 @@ def build_row(details, media_type, language, ratings, today):
 def main():
     candidates = []
     seen = set()
-    for media_type in MEDIA_TYPES:
-        for language in LANGUAGES:
-            print(f"Discovering {media_type}/{language}...", file=sys.stderr)
-            results = fetch_all_candidates(media_type, language)
-            print(f"  found {len(results)}", file=sys.stderr)
+
+    # The IMDb ratings download (one big file fetch) and the 6 TMDB
+    # discovery combos below are all fully independent of each other --
+    # running them one after another just serializes I/O-bound waits
+    # that could overlap. Same pool as the enrich() step further down.
+    with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
+        ratings_future = pool.submit(fetch_imdb_ratings)
+
+        print("Discovering candidates...", file=sys.stderr)
+        combos = [(mt, lang) for mt in MEDIA_TYPES for lang in LANGUAGES]
+        discover_results = pool.map(lambda c: fetch_all_candidates(*c), combos)
+        for (media_type, language), results in zip(combos, discover_results):
+            print(f"  {media_type}/{language}: found {len(results)}", file=sys.stderr)
             for r in results:
                 key = (r["id"], media_type, language)
                 if key not in seen:
                     seen.add(key)
                     candidates.append(key)
 
-    print(f"Total unique candidates: {len(candidates)}", file=sys.stderr)
+        print(f"Total unique candidates: {len(candidates)}", file=sys.stderr)
 
-    print("Downloading IMDb ratings...", file=sys.stderr)
-    ratings = fetch_imdb_ratings()
-    print(f"  loaded {len(ratings)} rated titles", file=sys.stderr)
+        ratings = ratings_future.result()
+        print(f"  loaded {len(ratings)} rated titles from IMDb", file=sys.stderr)
 
     # Computed once, not per movie candidate inside is_ott_released_in_india
     # -- it's the same value (today's date) for the whole run.
