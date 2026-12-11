@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Builds the Turso-hosted database the Stremio addon serves from: full
+Malayalam/Tamil/Hindi movie+series superset, sourced from TMDB (discovery +
+language + metadata truth) joined with IMDb's ratings file.
+
+Why TMDB for language instead of IMDb's own bulk data: IMDb's akas.tsv.gz
+`language` field only ever appears on *translated/alternate* title rows,
+never on the isOriginalTitle=1 row (confirmed empirically: 0 of 13M+ such
+rows have a non-null language) -- and region+language together label a
+dubbed/regionally-displayed title, not the film's actual production
+language (e.g. "Metropolis" shows up as region=IN, language=hi). IMDb's
+free bulk dataset has no original-production-language field at all. TMDB's
+`original_language` is real production metadata, so TMDB is the source of
+truth here; IMDb is only used for its ratings.
+
+This writes to a private Turso database the addon's own process queries --
+nothing here is published as a standing dataset in this repo (no data file
+is committed). That distinction matters: TMDB's API Terms of Use prohibit
+"making derivatives of the TMDB APIs or TMDB Content" as a shared/published
+artifact, but permit caching for up to 6 months for your own application's
+use. Rebuilt daily, read only by the addon's own serving process --
+ordinary caching for one application, not a derivative database shared
+with anyone else. Running the fetch on GitHub Actions instead of locally
+doesn't change that: what matters is where the *output* ends up (a private
+DB only this app reads), not which machine did the computing.
+
+No candidate cap -- this runs once a day as a GitHub Actions job, not live
+per request, so it pulls everything TMDB has for each (type, language)
+combination.
+"""
+
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+
+import libsql
+
+TMDB_KEY = os.environ.get("TMDB_KEY")
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
+for name, val in (
+    ("TMDB_KEY", TMDB_KEY),
+    ("TURSO_DATABASE_URL", TURSO_DATABASE_URL),
+    ("TURSO_AUTH_TOKEN", TURSO_AUTH_TOKEN),
+):
+    if not val:
+        sys.exit(f"{name} env var not set")
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+LANGUAGES = ("ml", "ta", "hi")
+MEDIA_TYPES = ("movie", "tv")
+CONCURRENT_BATCH_SIZE = 8
+IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
+RATINGS_CACHE_PATH = os.path.join(
+    os.path.dirname(__file__), "..", ".imdb_ratings_cache.tsv.gz"
+)
+
+SCHEMA = """
+CREATE TABLE titles_staging (
+    tconst TEXT PRIMARY KEY,
+    title_type TEXT NOT NULL,
+    language TEXT NOT NULL,
+    name TEXT,
+    original_name TEXT,
+    release_date TEXT,
+    runtime_minutes INTEGER,
+    genres TEXT,
+    is_adult INTEGER,
+    overview TEXT,
+    poster_path TEXT,
+    backdrop_path TEXT,
+    average_rating REAL,
+    num_votes INTEGER,
+    ott_released_in_india INTEGER
+);
+"""
+
+
+def curl_get(url, binary=False, retries=8):
+    last_err = None
+    for attempt in range(retries):
+        result = subprocess.run(
+            ["curl", "-s", "-A", UA, url], capture_output=True, timeout=60, check=False
+        )
+        if result.returncode == 0:
+            return result.stdout if binary else result.stdout.decode()
+        last_err = subprocess.CalledProcessError(
+            result.returncode, "curl", result.stdout, result.stderr
+        )
+        base = min(1.0 * (attempt + 1), 5.0)
+        time.sleep(base + random.uniform(0, base * 0.5))
+    raise last_err
+
+
+def tmdb_get(path, params):
+    params = dict(params, api_key=TMDB_KEY)
+    url = f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(params)}"
+    return json.loads(curl_get(url))
+
+
+def fetch_all_candidates(media_type, language):
+    results = []
+    page = 1
+    while True:
+        data = tmdb_get(
+            f"/discover/{media_type}",
+            {"with_original_language": language, "page": page, "include_adult": "true"},
+        )
+        batch = data.get("results", [])
+        if not batch:
+            break
+        results.extend(batch)
+        total_pages = data.get("total_pages", page)
+        if page >= total_pages:
+            break
+        page += 1
+        time.sleep(0.2)
+    return results
+
+
+def enrich(args):
+    tmdb_id, media_type, language = args
+    append = "external_ids,release_dates" if media_type == "movie" else "external_ids"
+    try:
+        data = tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": append})
+        return data, media_type, language
+    except Exception as e:
+        print(f"  enrich error for {media_type}/{tmdb_id}: {e}", file=sys.stderr)
+        return None, media_type, language
+
+
+def is_ott_released_in_india(details):
+    today = time.strftime("%Y-%m-%d")
+    for country in (details.get("release_dates") or {}).get("results", []):
+        if country.get("iso_3166_1") != "IN":
+            continue
+        for rd in country.get("release_dates", []):
+            if (
+                rd.get("type") in (4, 5)
+                and (rd.get("release_date") or "9999")[:10] <= today
+            ):
+                return True
+    return False
+
+
+def download_imdb_ratings():
+    data = curl_get(IMDB_RATINGS_URL, binary=True)
+    tmp_path = RATINGS_CACHE_PATH + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(data)
+    os.replace(tmp_path, RATINGS_CACHE_PATH)
+
+
+def load_imdb_ratings():
+    import csv
+    import gzip
+
+    ratings = {}
+    with gzip.open(RATINGS_CACHE_PATH, "rt", encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            ratings[row["tconst"]] = (float(row["averageRating"]), int(row["numVotes"]))
+    return ratings
+
+
+def build_row(details, media_type, language, ratings):
+    imdb_id = (details.get("external_ids") or {}).get("imdb_id")
+    if not imdb_id:
+        return None
+    rating = ratings.get(imdb_id)
+    runtime = details.get("runtime")
+    if runtime is None:
+        episode_runtimes = details.get("episode_run_time") or []
+        runtime = episode_runtimes[0] if episode_runtimes else None
+    release_date = details.get("release_date") or details.get("first_air_date") or None
+    return (
+        imdb_id,
+        "movie" if media_type == "movie" else "series",
+        language,
+        details.get("title") or details.get("name"),
+        details.get("original_title") or details.get("original_name"),
+        release_date,
+        runtime,
+        json.dumps([g["name"] for g in details.get("genres", [])]),
+        int(bool(details.get("adult", False))),
+        details.get("overview") or None,
+        details.get("poster_path"),
+        details.get("backdrop_path"),
+        rating[0] if rating else None,
+        rating[1] if rating else None,
+        int(is_ott_released_in_india(details)) if media_type == "movie" else 0,
+    )
+
+
+def main():
+    candidates = []
+    seen = set()
+    for media_type in MEDIA_TYPES:
+        for language in LANGUAGES:
+            print(f"Discovering {media_type}/{language}...", file=sys.stderr)
+            results = fetch_all_candidates(media_type, language)
+            print(f"  found {len(results)}", file=sys.stderr)
+            for r in results:
+                key = (r["id"], media_type, language)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(key)
+
+    print(f"Total unique candidates: {len(candidates)}", file=sys.stderr)
+
+    print("Downloading IMDb ratings...", file=sys.stderr)
+    download_imdb_ratings()
+    ratings = load_imdb_ratings()
+    print(f"  loaded {len(ratings)} rated titles", file=sys.stderr)
+
+    print("Enriching (details + external_ids + release_dates)...", file=sys.stderr)
+    rows = []
+    with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
+        for i, (details, media_type, language) in enumerate(
+            pool.map(enrich, candidates)
+        ):
+            if details is not None:
+                row = build_row(details, media_type, language, ratings)
+                if row:
+                    rows.append(row)
+            if (i + 1) % 500 == 0:
+                print(f"  enriched {i + 1}/{len(candidates)}", file=sys.stderr)
+
+    print(f"Final rows (matched to an IMDb id): {len(rows)}", file=sys.stderr)
+
+    print("Writing to Turso...", file=sys.stderr)
+    con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+    con.execute("DROP TABLE IF EXISTS titles_staging")
+    con.execute(SCHEMA)
+    con.executemany(
+        "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
+    )
+    # Atomic swap: build fully into the staging table above (the slow
+    # part), then drop the old live table and rename staging over it in
+    # one go -- the addon's live queries see either the fully-old table
+    # or the fully-new one, never a half-replaced state.
+    con.execute("DROP TABLE IF EXISTS titles")
+    con.execute("ALTER TABLE titles_staging RENAME TO titles")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_titles_query ON titles(title_type, language, release_date)"
+    )
+    con.commit()
+    con.close()
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()
