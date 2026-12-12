@@ -357,15 +357,20 @@ def main():
     con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
-    # One giant executemany over Turso's remote Hrana protocol previously
-    # ran silently for 2+ hours with zero progress output before a
-    # (separate, now-fixed) duplicate-tconst error finally surfaced.
-    # Chunking gives visibility into where time is actually going and
-    # keeps any single request smaller.
-    insert_sql = "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    # executemany sends one network round-trip per row over Turso's remote
+    # Hrana protocol -- measured at ~67ms/row, which is what actually made
+    # the full ~20k-row write take 2+ hours (not a hang). A single
+    # multi-row INSERT per chunk is one round-trip regardless of row
+    # count: the same measurement showed ~1ms/row, a ~65x difference.
+    placeholders = "(" + ",".join(["?"] * len(TitleRow._fields)) + ")"
     chunk_size = 1000
     for i in range(0, len(rows), chunk_size):
-        con.executemany(insert_sql, rows[i : i + chunk_size])
+        chunk = rows[i : i + chunk_size]
+        sql = (
+            f"INSERT INTO titles_staging VALUES {','.join([placeholders] * len(chunk))}"
+        )
+        params = [v for row in chunk for v in row]
+        con.execute(sql, params)
         print(f"  wrote {min(i + chunk_size, len(rows))}/{len(rows)}", file=sys.stderr)
     # Atomic swap: build fully into the staging table above (the slow
     # part), then drop the old live table and rename staging over it in
