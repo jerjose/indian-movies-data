@@ -333,14 +333,40 @@ def main():
 
     print(f"Final rows (matched to an IMDb id): {len(rows)}", file=sys.stderr)
 
+    # The discovery dedup above keys on (tmdb_id, media_type, language), but
+    # tconst (IMDb id) is the table's primary key -- two different TMDB
+    # entries (e.g. a title mis-tagged under two language combos, or a
+    # duplicate TMDB listing for the same film) can still resolve to the
+    # same tconst via external_ids, which executemany below would reject
+    # with a UNIQUE constraint violation. Dedup by tconst here, keeping the
+    # first occurrence.
+    seen_tconst = set()
+    deduped_rows = []
+    for row in rows:
+        if row.tconst not in seen_tconst:
+            seen_tconst.add(row.tconst)
+            deduped_rows.append(row)
+    if len(deduped_rows) != len(rows):
+        print(
+            f"  dropped {len(rows) - len(deduped_rows)} duplicate tconst rows",
+            file=sys.stderr,
+        )
+    rows = deduped_rows
+
     print("Writing to Turso...", file=sys.stderr)
     con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
-    con.executemany(
-        "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        rows,
-    )
+    # One giant executemany over Turso's remote Hrana protocol previously
+    # ran silently for 2+ hours with zero progress output before a
+    # (separate, now-fixed) duplicate-tconst error finally surfaced.
+    # Chunking gives visibility into where time is actually going and
+    # keeps any single request smaller.
+    insert_sql = "INSERT INTO titles_staging VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    chunk_size = 1000
+    for i in range(0, len(rows), chunk_size):
+        con.executemany(insert_sql, rows[i : i + chunk_size])
+        print(f"  wrote {min(i + chunk_size, len(rows))}/{len(rows)}", file=sys.stderr)
     # Atomic swap: build fully into the staging table above (the slow
     # part), then drop the old live table and rename staging over it in
     # one go -- the addon's live queries see either the fully-old table
