@@ -274,3 +274,71 @@ def test_title_row_field_count_matches_insert_placeholders():
     # in this order -- if TitleRow's fields ever drift from that, this
     # catches it instead of a silent column-misalignment at write time.
     assert len(ingest.TitleRow._fields) == 23
+
+
+# -- MDBList external ratings -------------------------------------------------
+
+
+def _mdblist_item(tconst="tt1", **scores):
+    return {
+        "ids": {"imdb": tconst},
+        "ratings": [
+            {"source": source, "value": None, "score": score}
+            for source, score in scores.items()
+        ],
+    }
+
+
+def test_parse_mdblist_item_keeps_known_sources_in_column_order():
+    item = _mdblist_item("tt1", imdb=72, letterboxd=64, tomatoes=50, tmdb=66, trakt=72)
+    assert ingest.parse_mdblist_item(item) == ("tt1", 50, None, 64, 66)
+
+
+def test_parse_mdblist_item_none_without_imdb_id_or_scores():
+    assert ingest.parse_mdblist_item({"ids": {}, "ratings": []}) is None
+    assert (
+        ingest.parse_mdblist_item(_mdblist_item("tt1", imdb=80, tomatoes=None)) is None
+    )
+
+
+Row = ingest.namedtuple("Row", ["tconst", "title_type"])
+
+
+def test_fetch_external_ratings_batches_by_kind(monkeypatch):
+    calls = []
+
+    def fake_batch(kind, tconsts):
+        calls.append((kind, list(tconsts)))
+        return [_mdblist_item(t, tmdb=70) for t in tconsts]
+
+    monkeypatch.setattr(ingest, "mdblist_batch", fake_batch)
+    monkeypatch.setattr(ingest, "MDBLIST_BATCH_SIZE", 2)
+    rows = [
+        Row("tt1", "movie"),
+        Row("tt2", "movie"),
+        Row("tt3", "movie"),
+        Row("tt4", "series"),
+    ]
+    results, requests_made = ingest.fetch_external_ratings(rows)
+    assert calls == [("movie", ["tt1", "tt2"]), ("movie", ["tt3"]), ("show", ["tt4"])]
+    assert requests_made == 3
+    assert [r[0] for r in results] == ["tt1", "tt2", "tt3", "tt4"]
+
+
+def test_fetch_external_ratings_stops_on_http_error(monkeypatch):
+    def fake_batch(kind, tconsts):
+        if tconsts == ["tt3"]:
+            raise ingest.urllib.error.HTTPError("u", 429, "limit", {}, None)
+        return [_mdblist_item(t, tmdb=70) for t in tconsts]
+
+    monkeypatch.setattr(ingest, "mdblist_batch", fake_batch)
+    monkeypatch.setattr(ingest, "MDBLIST_BATCH_SIZE", 2)
+    rows = [
+        Row("tt1", "movie"),
+        Row("tt2", "movie"),
+        Row("tt3", "movie"),
+        Row("tt4", "series"),
+    ]
+    results, requests_made = ingest.fetch_external_ratings(rows)
+    assert requests_made == 1
+    assert [r[0] for r in results] == ["tt1", "tt2"]

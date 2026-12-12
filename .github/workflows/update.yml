@@ -28,6 +28,7 @@ jobs:
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          MDBLIST_KEY: ${{ secrets.MDBLIST_KEY }}
           # scheduled (cron) runs have no input -> defaults to "0" (no cap,
           # full superset); manual workflow_dispatch runs can override
           CANDIDATE_CAP_PER_COMBO: ${{ github.event.inputs.candidate_cap || '0' }}

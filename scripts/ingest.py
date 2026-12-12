@@ -38,7 +38,9 @@ import random
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -55,6 +57,9 @@ for name, val in (
 ):
     if not val:
         sys.exit(f"{name} env var not set")
+# Optional: without it the external-ratings stage is skipped and the
+# addon keeps serving whatever ratings the last keyed run stored.
+MDBLIST_KEY = os.environ.get("MDBLIST_KEY")
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 LANGUAGES = ("ml", "ta", "hi")
@@ -66,6 +71,31 @@ CONCURRENT_BATCH_SIZE = 8
 # for running this script locally without setting the env var at all.
 CANDIDATE_CAP_PER_COMBO = int(os.environ.get("CANDIDATE_CAP_PER_COMBO", "10")) or None
 IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
+
+# MDBList aggregates other sites' ratings by IMDb id. One batch request
+# takes up to 200 ids and counts as a single request against the account's
+# daily quota (1,000/day on the free plan, shared with anything else that
+# uses the same account), so the full ~17k-title refresh costs ~86/day.
+MDBLIST_URL = "https://api.mdblist.com/imdb/{kind}"
+MDBLIST_BATCH_SIZE = 200
+MDBLIST_KIND = {"movie": "movie", "series": "show"}
+# MDBList source name -> external_ratings column. Stored as MDBList's
+# normalized 0-100 `score`, not the per-source `value`: Letterboxd's value
+# comes back out of 5 from the single-title endpoint but out of 10 from
+# the batch endpoint, while score is consistent.
+EXTERNAL_RATING_COLUMNS = {
+    "tomatoes": "rt_score",
+    "metacritic": "metacritic_score",
+    "letterboxd": "letterboxd_score",
+    "tmdb": "tmdb_score",
+}
+EXTERNAL_RATINGS_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS external_ratings (
+    tconst TEXT PRIMARY KEY,
+    {", ".join(f"{col} INTEGER" for col in EXTERNAL_RATING_COLUMNS.values())},
+    updated_ordinal INTEGER
+) WITHOUT ROWID
+"""
 
 SCHEMA = """
 CREATE TABLE titles_staging (
@@ -116,6 +146,67 @@ def tmdb_get(path, params):
     params = dict(params, api_key=TMDB_KEY)
     url = f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(params)}"
     return json.loads(curl_get(url))
+
+
+def parse_mdblist_item(item):
+    """One MDBList batch-response item -> (tconst, *scores) in
+    EXTERNAL_RATING_COLUMNS order, or None if it has no IMDb id or none of
+    the sources we keep. A missing source comes back with score null.
+    """
+    tconst = (item.get("ids") or {}).get("imdb")
+    if not tconst:
+        return None
+    scores = {r.get("source"): r.get("score") for r in item.get("ratings") or []}
+    values = [scores.get(source) for source in EXTERNAL_RATING_COLUMNS]
+    if all(v is None for v in values):
+        return None
+    return (tconst, *values)
+
+
+def mdblist_batch(kind, tconsts):
+    url = (
+        MDBLIST_URL.format(kind=kind)
+        + "?"
+        + urllib.parse.urlencode({"apikey": MDBLIST_KEY})
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"ids": tconsts}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read())
+
+
+def fetch_external_ratings(rows):
+    """Batch-fetch MDBList ratings for every row. Stops at the first failed
+    request (quota exhausted, outage) and returns what it has -- the
+    remaining titles keep their previously stored ratings. Errors print
+    only the HTTP status, never the URL (it carries the API key).
+    """
+    results = []
+    requests_made = 0
+    for title_type, kind in MDBLIST_KIND.items():
+        tconsts = [r.tconst for r in rows if r.title_type == title_type]
+        for i in range(0, len(tconsts), MDBLIST_BATCH_SIZE):
+            try:
+                items = mdblist_batch(kind, tconsts[i : i + MDBLIST_BATCH_SIZE])
+            except urllib.error.HTTPError as e:
+                print(f"  MDBList HTTP {e.code}, stopping early", file=sys.stderr)
+                return results, requests_made
+            except (urllib.error.URLError, TimeoutError, ValueError) as e:
+                print(f"  MDBList {type(e).__name__}, stopping early", file=sys.stderr)
+                return results, requests_made
+            requests_made += 1
+            if not isinstance(items, list):
+                print(
+                    "  MDBList returned an error object, stopping early",
+                    file=sys.stderr,
+                )
+                return results, requests_made
+            results.extend(p for p in map(parse_mdblist_item, items) if p)
+    return results, requests_made
 
 
 def fetch_all_candidates(media_type, language):
@@ -477,12 +568,37 @@ def main():
     # addon's 7-day trending lookback.
     retention_cutoff = today_ordinal - 33
     con.execute("DELETE FROM votes_history WHERE snapshot_date < ?", [retention_cutoff])
+    stage_times["votes_history write + retention"] = time.monotonic() - stage_start
+
+    stage_start = time.monotonic()
+    # external_ratings persists across runs (upserted, never dropped like
+    # titles), so a skipped or partial MDBList fetch leaves the previous
+    # ratings in place. Created even without a key: the addon LEFT JOINs
+    # it, and the join needs the table to exist.
+    con.execute(EXTERNAL_RATINGS_SCHEMA)
+    if MDBLIST_KEY:
+        print("Fetching external ratings (MDBList)...", file=sys.stderr)
+        external, requests_made = fetch_external_ratings(rows)
+        print(
+            f"  {len(external)} titles rated, {requests_made} requests",
+            file=sys.stderr,
+        )
+        ext_placeholders = (
+            "(" + ",".join(["?"] * (len(EXTERNAL_RATING_COLUMNS) + 2)) + ")"
+        )
+        for i in range(0, len(external), chunk_size):
+            chunk = external[i : i + chunk_size]
+            sql = (
+                "INSERT OR REPLACE INTO external_ratings VALUES "
+                f"{','.join([ext_placeholders] * len(chunk))}"
+            )
+            con.execute(sql, [v for row in chunk for v in (*row, today_ordinal)])
+    else:
+        print("MDBLIST_KEY not set, skipping external ratings", file=sys.stderr)
 
     con.commit()
     con.close()
-    stage_times["votes_history write + retention + commit"] = (
-        time.monotonic() - stage_start
-    )
+    stage_times["external ratings + commit"] = time.monotonic() - stage_start
 
     print("\nTiming summary:", file=sys.stderr)
     for label, elapsed in stage_times.items():
