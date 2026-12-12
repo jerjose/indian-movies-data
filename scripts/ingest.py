@@ -471,6 +471,23 @@ def main():
         )
     rows = deduped_rows
 
+    # Fetched before opening the Turso connection, not alongside the
+    # external_ratings write below: the fetch takes minutes, and Turso
+    # drops a connection left idle that long ("stream not found"), which
+    # failed the whole run at the final commit.
+    external = []
+    if MDBLIST_KEY:
+        stage_start = time.monotonic()
+        print("Fetching external ratings (MDBList)...", file=sys.stderr)
+        external, requests_made = fetch_external_ratings(rows)
+        print(
+            f"  {len(external)} titles rated, {requests_made} requests",
+            file=sys.stderr,
+        )
+        stage_times["external ratings fetch"] = time.monotonic() - stage_start
+    else:
+        print("MDBLIST_KEY not set, skipping external ratings", file=sys.stderr)
+
     stage_start = time.monotonic()
     print("Writing to Turso...", file=sys.stderr)
     con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
@@ -576,29 +593,18 @@ def main():
     # ratings in place. Created even without a key: the addon LEFT JOINs
     # it, and the join needs the table to exist.
     con.execute(EXTERNAL_RATINGS_SCHEMA)
-    if MDBLIST_KEY:
-        print("Fetching external ratings (MDBList)...", file=sys.stderr)
-        external, requests_made = fetch_external_ratings(rows)
-        print(
-            f"  {len(external)} titles rated, {requests_made} requests",
-            file=sys.stderr,
+    ext_placeholders = "(" + ",".join(["?"] * (len(EXTERNAL_RATING_COLUMNS) + 2)) + ")"
+    for i in range(0, len(external), chunk_size):
+        chunk = external[i : i + chunk_size]
+        sql = (
+            "INSERT OR REPLACE INTO external_ratings VALUES "
+            f"{','.join([ext_placeholders] * len(chunk))}"
         )
-        ext_placeholders = (
-            "(" + ",".join(["?"] * (len(EXTERNAL_RATING_COLUMNS) + 2)) + ")"
-        )
-        for i in range(0, len(external), chunk_size):
-            chunk = external[i : i + chunk_size]
-            sql = (
-                "INSERT OR REPLACE INTO external_ratings VALUES "
-                f"{','.join([ext_placeholders] * len(chunk))}"
-            )
-            con.execute(sql, [v for row in chunk for v in (*row, today_ordinal)])
-    else:
-        print("MDBLIST_KEY not set, skipping external ratings", file=sys.stderr)
+        con.execute(sql, [v for row in chunk for v in (*row, today_ordinal)])
 
     con.commit()
     con.close()
-    stage_times["external ratings + commit"] = time.monotonic() - stage_start
+    stage_times["external ratings write + commit"] = time.monotonic() - stage_start
 
     print("\nTiming summary:", file=sys.stderr)
     for label, elapsed in stage_times.items():
