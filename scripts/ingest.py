@@ -96,7 +96,7 @@ CREATE TABLE titles_staging (
 """
 
 
-def curl_get(url, binary=False, retries=8):
+def curl_get(url, binary=False, retries=15):
     last_err = None
     for attempt in range(retries):
         result = subprocess.run(
@@ -107,7 +107,7 @@ def curl_get(url, binary=False, retries=8):
         last_err = subprocess.CalledProcessError(
             result.returncode, "curl", result.stdout, result.stderr
         )
-        base = min(1.0 * (attempt + 1), 5.0)
+        base = min(1.0 * (attempt + 1), 15.0)
         time.sleep(base + random.uniform(0, base * 0.5))
     raise last_err
 
