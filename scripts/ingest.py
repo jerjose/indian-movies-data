@@ -288,6 +288,13 @@ def build_row(details, media_type, language, ratings, today):
 
 
 def main():
+    # Per-stage wall-clock timing, printed as a summary at the end -- lets
+    # a slow run be diagnosed from its own output instead of guessing
+    # which stage ate the time (how the votes_history stall above went
+    # unnoticed for so long: no stage was ever timed).
+    stage_times = {}
+    run_start = time.monotonic()
+
     candidates = []
     seen = set()
 
@@ -295,6 +302,7 @@ def main():
     # discovery combos below are all fully independent of each other --
     # running them one after another just serializes I/O-bound waits
     # that could overlap. Same pool as the enrich() step further down.
+    stage_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
         ratings_future = pool.submit(fetch_imdb_ratings)
 
@@ -313,11 +321,15 @@ def main():
 
         ratings = ratings_future.result()
         print(f"  loaded {len(ratings)} rated titles from IMDb", file=sys.stderr)
+    stage_times["discovery + ratings download (overlapped)"] = (
+        time.monotonic() - stage_start
+    )
 
     # Computed once, not per movie candidate inside is_ott_released_in_india
     # -- it's the same value (today's date) for the whole run.
     today = time.strftime("%Y-%m-%d")
 
+    stage_start = time.monotonic()
     print("Enriching (details + external_ids + release_dates)...", file=sys.stderr)
     rows = []
     with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
@@ -330,6 +342,7 @@ def main():
                     rows.append(row)
             if (i + 1) % 500 == 0:
                 print(f"  enriched {i + 1}/{len(candidates)}", file=sys.stderr)
+    stage_times["enrichment"] = time.monotonic() - stage_start
 
     print(f"Final rows (matched to an IMDb id): {len(rows)}", file=sys.stderr)
 
@@ -353,6 +366,7 @@ def main():
         )
     rows = deduped_rows
 
+    stage_start = time.monotonic()
     print("Writing to Turso...", file=sys.stderr)
     con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
     con.execute("DROP TABLE IF EXISTS titles_staging")
@@ -381,7 +395,11 @@ def main():
     con.execute(
         "CREATE INDEX IF NOT EXISTS idx_titles_query ON titles(title_type, language, release_date)"
     )
+    stage_times["titles write (staging + swap + index)"] = (
+        time.monotonic() - stage_start
+    )
 
+    stage_start = time.monotonic()
     # votes_history accumulates across days (never dropped/replaced like
     # titles) -- the addon's Trending catalog needs it to compute real
     # vote velocity (today's count vs ~7 days ago), which release-date age
@@ -448,6 +466,15 @@ def main():
 
     con.commit()
     con.close()
+    stage_times["votes_history write + retention + commit"] = (
+        time.monotonic() - stage_start
+    )
+
+    print("\nTiming summary:", file=sys.stderr)
+    for label, elapsed in stage_times.items():
+        print(f"  {label}: {elapsed:.1f}s", file=sys.stderr)
+    print(f"  TOTAL: {time.monotonic() - run_start:.1f}s", file=sys.stderr)
+
     print("Done.")
 
 
