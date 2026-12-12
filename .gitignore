@@ -1,4 +1,6 @@
 .venv/
+.venv_test/
 .debug/
 __pycache__/
 *.pyc
+.env
