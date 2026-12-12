@@ -418,14 +418,28 @@ def main():
     # Keep a title's snapshot if it has *either* an IMDb or a TMDB vote
     # count -- a title missing one shouldn't be dropped from history
     # entirely just because the other source hasn't caught up yet.
-    con.executemany(
-        "INSERT OR REPLACE INTO votes_history VALUES (?, ?, ?, ?)",
-        [
-            (r.tconst, today_ordinal, r.num_votes, r.tmdb_vote_count)
-            for r in rows
-            if r.num_votes is not None or r.tmdb_vote_count is not None
-        ],
-    )
+    history_rows = [
+        (r.tconst, today_ordinal, r.num_votes, r.tmdb_vote_count)
+        for r in rows
+        if r.num_votes is not None or r.tmdb_vote_count is not None
+    ]
+    # Same executemany pitfall as the titles write above: one network
+    # round-trip per row over Turso's remote Hrana protocol. A single
+    # multi-row INSERT per chunk avoids it.
+    history_placeholders = "(?, ?, ?, ?)"
+    print("Writing votes_history...", file=sys.stderr)
+    for i in range(0, len(history_rows), chunk_size):
+        chunk = history_rows[i : i + chunk_size]
+        sql = (
+            "INSERT OR REPLACE INTO votes_history VALUES "
+            f"{','.join([history_placeholders] * len(chunk))}"
+        )
+        params = [v for row in chunk for v in row]
+        con.execute(sql, params)
+        print(
+            f"  wrote {min(i + chunk_size, len(history_rows))}/{len(history_rows)}",
+            file=sys.stderr,
+        )
     # Retention: 30 days of history, plus a small buffer so a missed/late
     # run doesn't leave a gap with nothing to compare against for the
     # addon's 7-day trending lookback.
