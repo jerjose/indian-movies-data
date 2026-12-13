@@ -306,29 +306,12 @@ def split_date_range(gte, lte):
     return (gte, mid), (mid + timedelta(days=1), lte)
 
 
-def discover(media_type, language, gte=None, lte=None):
-    """Every TMDB result for one (type, language), optionally within a
-    release-date range. A query matching more than DISCOVER_RESULT_CAP is
-    split into date halves, recursively, since TMDB serves at most 500
-    pages. Unbounded queries also return undated titles; once a query has
-    to be split, undated titles for that combo can't be reached by
-    discovery (date filters exclude them) -- they're logged, and existing
-    ones still get refreshed by id.
-    """
-    first = discover_page(media_type, language, 1, gte, lte)
-    total = first.get("total_results", 0)
-    if total > DISCOVER_RESULT_CAP:
-        halves = split_date_range(
-            gte or DISCOVER_DATE_MIN, lte or date.today() + timedelta(days=3650)
-        )
-        if halves:
-            if gte is None and lte is None:
-                print(
-                    f"  {media_type}/{language}: {total} results > cap, "
-                    "splitting by date (undated titles not reachable)",
-                    file=sys.stderr,
-                )
-            return [r for half in halves for r in discover(media_type, language, *half)]
+RESULT_DATE_FIELD = {"movie": "release_date", "tv": "first_air_date"}
+
+
+def page_through(media_type, language, first, gte=None, lte=None):
+    """All results of a query whose page 1 is already fetched, up to
+    TMDB's 500-page limit."""
     results = list(first.get("results", []))
     total_pages = min(first.get("total_pages", 1), DISCOVER_RESULT_CAP // 20)
     for page in range(2, total_pages + 1):
@@ -341,6 +324,45 @@ def discover(media_type, language, gte=None, lte=None):
     if CANDIDATE_CAP_PER_COMBO:
         results = results[:CANDIDATE_CAP_PER_COMBO]
     return results
+
+
+def discover(media_type, language, gte=None, lte=None):
+    """Every TMDB result for one (type, language), optionally within a
+    release-date range. A query matching more than DISCOVER_RESULT_CAP is
+    split into date halves, recursively, since TMDB serves at most 500
+    pages.
+
+    Date filters exclude undated titles, so when a whole combo has to be
+    split, its unsplit query (the 10,000 most popular) is also paged
+    through and its undated results kept -- that reaches every undated
+    title except any ranked below the cap.
+    """
+    first = discover_page(media_type, language, 1, gte, lte)
+    total = first.get("total_results", 0)
+    if total > DISCOVER_RESULT_CAP:
+        halves = split_date_range(
+            gte or DISCOVER_DATE_MIN, lte or date.today() + timedelta(days=3650)
+        )
+        if halves:
+            dated = [
+                r for half in halves for r in discover(media_type, language, *half)
+            ]
+            if gte is None and lte is None:
+                date_field = RESULT_DATE_FIELD[media_type]
+                undated = [
+                    r
+                    for r in page_through(media_type, language, first)
+                    if not r.get(date_field)
+                ]
+                print(
+                    f"  {media_type}/{language}: {total} results > cap, split by "
+                    f"date ({len(dated)} dated) + {len(undated)} undated from the "
+                    "top results",
+                    file=sys.stderr,
+                )
+                return dated + undated
+            return dated
+    return page_through(media_type, language, first, gte, lte)
 
 
 def discover_keys(gte=None, lte=None):

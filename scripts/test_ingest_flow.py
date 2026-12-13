@@ -59,7 +59,7 @@ class FakeTmdb:
             date_param = ingest.DISCOVER_DATE_PARAM[media_type]
             gte, lte = params.get(f"{date_param}.gte"), params.get(f"{date_param}.lte")
             hits = [
-                {"id": d["id"]}
+                {"id": d["id"], date_key: d[date_key] or ""}
                 for (mt, _), d in sorted(self.titles.items())
                 if mt == media_type
                 and d["original_language"] == params["with_original_language"]
@@ -300,3 +300,13 @@ def test_backup_run_works_when_nothing_ran_today(env):
     tmdb.add("movie", 2, "ml", RECENT, "tt002")
     titles = run("daily", SKIP_IF_DONE_TODAY=True)
     assert "tt002" in titles
+
+
+def test_discover_split_still_reaches_undated_titles(env, monkeypatch):
+    tmdb, _imdb, _run = env
+    for i in range(1, 8):
+        tmdb.add("movie", i, "hi", f"20{10 + i}-01-01", f"tt{i:03}")
+    tmdb.add("movie", 50, "hi", None, "tt050")  # undated
+    monkeypatch.setattr(ingest, "DISCOVER_RESULT_CAP", 3)
+    ids = sorted(r["id"] for r in ingest.discover("movie", "hi"))
+    assert ids == [*range(1, 8), 50]
