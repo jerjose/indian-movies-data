@@ -152,7 +152,9 @@ CREATE TABLE titles_staging (
     backdrop_path TEXT,
     average_rating REAL,
     num_votes INTEGER,
-    ott_released_in_india INTEGER,
+    ott_released_in_india INTEGER,  -- any country's TMDB digital/physical date
+                                    -- has passed (name predates that; the addon
+                                    -- reads this column)
     tmdb_rating REAL,
     tmdb_vote_count INTEGER,
     tagline TEXT,
@@ -162,7 +164,9 @@ CREATE TABLE titles_staging (
     number_of_seasons INTEGER,   -- series only, NULL for movies
     number_of_episodes INTEGER,  -- series only, NULL for movies
     tmdb_id INTEGER,             -- for re-fetching details by id
-    last_enriched INTEGER        -- date.toordinal() of the last details fetch
+    last_enriched INTEGER,       -- date.toordinal() of the last details fetch
+    digital_anywhere INTEGER,    -- JustWatch lists it in any country (sticky)
+    digital_first_seen INTEGER   -- date.toordinal() digital_anywhere first became 1
 );
 """
 
@@ -328,7 +332,7 @@ def enrich(args):
     tmdb_id, media_type, language = args
     # credits + videos cost nothing extra -- same single call via
     # append_to_response, just a longer comma list.
-    append = "external_ids,credits,videos"
+    append = "external_ids,credits,videos,watch/providers"
     if media_type == "movie":
         append += ",release_dates"
     try:
@@ -339,10 +343,12 @@ def enrich(args):
         return None, media_type, language
 
 
-def is_ott_released_in_india(details, today):
+def has_digital_release_date(details, today):
+    """True if any country's TMDB release dates include a digital (4) or
+    physical (5) release on or before today. Any country, not just India:
+    a digital release anywhere means HD copies exist.
+    """
     for country in (details.get("release_dates") or {}).get("results", []):
-        if country.get("iso_3166_1") != "IN":
-            continue
         for rd in country.get("release_dates", []):
             if (
                 rd.get("type") in (4, 5)
@@ -350,6 +356,21 @@ def is_ott_released_in_india(details, today):
             ):
                 return True
     return False
+
+
+WATCH_MONETIZATION_TYPES = ("flatrate", "free", "ads", "rent", "buy")
+
+
+def has_watch_providers(details):
+    """True if JustWatch (via TMDB's watch/providers) lists the title on
+    any platform in any country, rent and buy included.
+    """
+    countries = (details.get("watch/providers") or {}).get("results") or {}
+    return any(
+        country.get(kind)
+        for country in countries.values()
+        for kind in WATCH_MONETIZATION_TYPES
+    )
 
 
 def fetch_imdb_ratings():
@@ -424,6 +445,8 @@ TitleRow = namedtuple(
         "number_of_episodes",
         "tmdb_id",
         "last_enriched",
+        "digital_anywhere",
+        "digital_first_seen",
     ],
 )
 
@@ -454,7 +477,7 @@ def build_row(details, media_type, language, ratings, today):
         average_rating=rating[0] if rating else None,
         num_votes=rating[1] if rating else None,
         ott_released_in_india=(
-            int(is_ott_released_in_india(details, today))
+            int(has_digital_release_date(details, today))
             if media_type == "movie"
             else 0
         ),
@@ -472,6 +495,12 @@ def build_row(details, media_type, language, ratings, today):
         else None,
         tmdb_id=details.get("id"),
         last_enriched=date.fromisoformat(today).toordinal(),
+        digital_anywhere=int(has_watch_providers(details)),
+        digital_first_seen=(
+            date.fromisoformat(today).toordinal()
+            if has_watch_providers(details)
+            else None
+        ),
     )
 
 
@@ -598,14 +627,64 @@ def enrich_all(keys, ratings, today_str, stage_times):
     return deduped, gone
 
 
+def table_columns(con, table):
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def schema_column_types():
+    """{column: type} parsed from SCHEMA, for adding new columns in place."""
+    types = {}
+    for line in SCHEMA.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] in TitleRow._fields:
+            types[parts[0]] = parts[1].rstrip(",")
+    return types
+
+
+def add_missing_columns(con):
+    """Bring an existing titles table up to SCHEMA by adding any columns
+    it lacks, so a daily run works after new fields are introduced
+    without needing a full rebuild first.
+    """
+    existing = table_columns(con, "titles")
+    for column, col_type in schema_column_types().items():
+        if column not in existing:
+            con.execute(f"ALTER TABLE titles ADD COLUMN {column} {col_type}")
+
+
+# Columns an upsert must not simply overwrite: being digital is sticky (a
+# film doesn't become un-released, and a bad provider-data day shouldn't
+# hide anything), and the first-seen date keeps its earliest value.
+STICKY_UPDATES = {
+    "digital_anywhere": "MAX(COALESCE(titles.digital_anywhere, 0), "
+    "excluded.digital_anywhere)",
+    "digital_first_seen": "COALESCE(titles.digital_first_seen, "
+    "excluded.digital_first_seen)",
+}
+
+
 def write_full(con, rows):
     """Atomic rebuild: fill a staging table, then drop the live table and
     rename staging over it -- the addon sees either the whole old table
-    or the whole new one, never a half-written state.
+    or the whole new one, never a half-written state. Sticky digital
+    fields are carried over from the old table first.
     """
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
     chunked_insert(con, "INSERT INTO titles_staging", rows, len(TitleRow._fields))
+    if {"digital_anywhere", "digital_first_seen"} <= table_columns(con, "titles"):
+        con.execute(
+            """
+            UPDATE titles_staging SET
+                digital_anywhere = MAX(digital_anywhere, COALESCE(
+                    (SELECT t.digital_anywhere FROM titles t
+                     WHERE t.tconst = titles_staging.tconst), 0)),
+                digital_first_seen = COALESCE(
+                    (SELECT t.digital_first_seen FROM titles t
+                     WHERE t.tconst = titles_staging.tconst),
+                    digital_first_seen)
+            """
+        )
     con.execute("DROP TABLE IF EXISTS titles")
     con.execute("ALTER TABLE titles_staging RENAME TO titles")
     con.execute(
@@ -615,8 +694,11 @@ def write_full(con, rows):
 
 
 def write_daily(con, rows, delete_tconsts, ratings, db_tconsts):
+    add_missing_columns(con)
     cols = TitleRow._fields
-    update_set = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "tconst")
+    update_set = ", ".join(
+        f"{c} = {STICKY_UPDATES.get(c, f'excluded.{c}')}" for c in cols if c != "tconst"
+    )
     chunked_insert(
         con,
         f"INSERT INTO titles ({', '.join(cols)})",

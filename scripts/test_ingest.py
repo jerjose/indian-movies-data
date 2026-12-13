@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import ingest
 
 
-def test_is_ott_released_in_india_true_for_in_digital_release():
+def test_has_digital_release_date_true_for_in_digital_release():
     details = {
         "release_dates": {
             "results": [
@@ -31,10 +31,10 @@ def test_is_ott_released_in_india_true_for_in_digital_release():
             ]
         }
     }
-    assert ingest.is_ott_released_in_india(details, "2026-06-01") is True
+    assert ingest.has_digital_release_date(details, "2026-06-01") is True
 
 
-def test_is_ott_released_in_india_true_for_physical_release():
+def test_has_digital_release_date_true_for_physical_release():
     details = {
         "release_dates": {
             "results": [
@@ -47,10 +47,10 @@ def test_is_ott_released_in_india_true_for_physical_release():
             ]
         }
     }
-    assert ingest.is_ott_released_in_india(details, "2026-06-01") is True
+    assert ingest.has_digital_release_date(details, "2026-06-01") is True
 
 
-def test_is_ott_released_in_india_false_for_wrong_country():
+def test_has_digital_release_date_any_country():
     details = {
         "release_dates": {
             "results": [
@@ -63,10 +63,10 @@ def test_is_ott_released_in_india_false_for_wrong_country():
             ]
         }
     }
-    assert ingest.is_ott_released_in_india(details, "2026-06-01") is False
+    assert ingest.has_digital_release_date(details, "2026-06-01") is True
 
 
-def test_is_ott_released_in_india_false_for_wrong_release_type():
+def test_has_digital_release_date_false_for_wrong_release_type():
     # type 3 is theatrical, not digital/physical
     details = {
         "release_dates": {
@@ -80,10 +80,10 @@ def test_is_ott_released_in_india_false_for_wrong_release_type():
             ]
         }
     }
-    assert ingest.is_ott_released_in_india(details, "2026-06-01") is False
+    assert ingest.has_digital_release_date(details, "2026-06-01") is False
 
 
-def test_is_ott_released_in_india_false_if_release_date_in_future():
+def test_has_digital_release_date_false_if_release_date_in_future():
     details = {
         "release_dates": {
             "results": [
@@ -96,11 +96,11 @@ def test_is_ott_released_in_india_false_if_release_date_in_future():
             ]
         }
     }
-    assert ingest.is_ott_released_in_india(details, "2026-06-01") is False
+    assert ingest.has_digital_release_date(details, "2026-06-01") is False
 
 
-def test_is_ott_released_in_india_false_for_no_release_dates():
-    assert ingest.is_ott_released_in_india({}, "2026-06-01") is False
+def test_has_digital_release_date_false_for_no_release_dates():
+    assert ingest.has_digital_release_date({}, "2026-06-01") is False
 
 
 def test_extract_cast_names_top_5_only():
@@ -273,7 +273,7 @@ def test_title_row_field_count_matches_insert_placeholders():
     # SCHEMA/the INSERT statement in main() both assume this many columns
     # in this order -- if TitleRow's fields ever drift from that, this
     # catches it instead of a silent column-misalignment at write time.
-    assert len(ingest.TitleRow._fields) == 25
+    assert len(ingest.TitleRow._fields) == 27
 
 
 # -- MDBList external ratings -------------------------------------------------
@@ -342,3 +342,22 @@ def test_fetch_external_ratings_stops_on_http_error(monkeypatch):
     results, requests_made = ingest.fetch_external_ratings(rows)
     assert requests_made == 1
     assert [r[0] for r in results] == ["tt1", "tt2"]
+
+
+# -- JustWatch providers (watch/providers) -----------------------------------
+
+
+def test_has_watch_providers_any_country_any_type():
+    details = {
+        "watch/providers": {
+            "results": {"US": {"link": "x", "rent": [{"provider_id": 2}]}}
+        }
+    }
+    assert ingest.has_watch_providers(details) is True
+
+
+def test_has_watch_providers_false_when_only_links_or_empty():
+    assert ingest.has_watch_providers({}) is False
+    assert ingest.has_watch_providers({"watch/providers": {"results": {}}}) is False
+    details = {"watch/providers": {"results": {"IN": {"link": "x", "flatrate": []}}}}
+    assert ingest.has_watch_providers(details) is False

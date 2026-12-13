@@ -27,7 +27,16 @@ class FakeTmdb:
     def __init__(self):
         self.titles = {}
 
-    def add(self, media_type, tmdb_id, language, release_date, imdb_id, **extra):
+    def add(
+        self,
+        media_type,
+        tmdb_id,
+        language,
+        release_date,
+        imdb_id,
+        providers=False,
+        **extra,
+    ):
         self.titles[(media_type, tmdb_id)] = {
             "id": tmdb_id,
             "original_language": language,
@@ -36,6 +45,9 @@ class FakeTmdb:
             "external_ids": {"imdb_id": imdb_id},
             "vote_average": 7.0,
             "vote_count": 100,
+            "watch/providers": {
+                "results": {"US": {"rent": [{"provider_id": 2}]}} if providers else {}
+            },
             **extra,
         }
 
@@ -184,3 +196,50 @@ def test_votes_history_snapshot(env):
         "SELECT tconst, snapshot_date, num_votes FROM votes_history"
     ).fetchall()
     assert rows == [("tt001", TODAY.toordinal(), 100)]
+
+
+def _digital(tconst):
+    con = ingest.connect()
+    row = con.execute(
+        "SELECT digital_anywhere, digital_first_seen FROM titles WHERE tconst = ?",
+        [tconst],
+    ).fetchone()
+    con.close()
+    return row
+
+
+def test_digital_flag_is_sticky_and_keeps_first_seen(env, monkeypatch):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", RECENT, "tt001", providers=True)
+    run("full")
+    assert _digital("tt001") == (1, TODAY.toordinal())
+
+    # A later day: providers vanish from TMDB's data. Still digital, date kept.
+    tmdb.titles[("movie", 1)]["watch/providers"] = {"results": {}}
+    later = TODAY + timedelta(days=3)
+
+    class LaterDate(date):
+        @classmethod
+        def today(cls):
+            return cls(later.year, later.month, later.day)
+
+    monkeypatch.setattr(ingest, "date", LaterDate)
+    run("daily")
+    assert _digital("tt001") == (1, TODAY.toordinal())
+
+    # A full rebuild carries both over too.
+    run("full")
+    assert _digital("tt001") == (1, TODAY.toordinal())
+
+
+def test_daily_adds_new_columns_to_an_older_table(env):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001", providers=True)
+    run("full")
+    con = ingest.connect()
+    con.execute("ALTER TABLE titles DROP COLUMN digital_first_seen")
+    con.execute("ALTER TABLE titles DROP COLUMN digital_anywhere")
+    con.commit()
+    con.close()
+    run("daily")
+    assert _digital("tt001") == (1, TODAY.toordinal())
