@@ -277,3 +277,26 @@ def test_unmatched_due_spreads_rechecks():
     assert ingest.unmatched_due(0, 100, 130)
     assert not ingest.unmatched_due(5, 100, 134)  # 30 + 5
     assert ingest.unmatched_due(5, 100, 135)
+
+
+def test_backup_run_skips_when_today_already_done(env, monkeypatch):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    run("full")
+
+    calls = []
+    monkeypatch.setattr(ingest, "tmdb_get", lambda p, q: calls.append(p) or {})
+    run("daily", SKIP_IF_DONE_TODAY=True)
+    assert calls == []  # exited before any request
+
+
+def test_backup_run_works_when_nothing_ran_today(env):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    run("full")
+    con = ingest.connect()
+    con.execute("DELETE FROM ingest_runs")
+    con.commit()
+    tmdb.add("movie", 2, "ml", RECENT, "tt002")
+    titles = run("daily", SKIP_IF_DONE_TODAY=True)
+    assert "tt002" in titles

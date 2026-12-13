@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS unmatched_titles (
 ) WITHOUT ROWID
 """
 
+# Set by the workflow's backup schedule: exit at once if a run already
+# succeeded today, so the backup only does work when the main run was
+# dropped or failed.
+SKIP_IF_DONE_TODAY = os.environ.get("SKIP_IF_DONE_TODAY") == "1"
+RUNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ingest_runs (
+    run_date INTEGER PRIMARY KEY,  -- date.toordinal() of a successful run
+    mode TEXT,
+    finished_at TEXT
+)
+"""
+
 # TMDB's status_code for "The resource you requested could not be found."
 TMDB_NOT_FOUND = 34
 # TMDB's /discover stops at page 500 (20 results/page). A query matching
@@ -580,6 +592,18 @@ def chunked_in(con, sql_template, values, size=500):
         con.execute(sql_template.format(in_=",".join(["?"] * len(chunk))), chunk)
 
 
+def already_ran_today(today_ordinal):
+    con = connect()
+    try:
+        con.execute(RUNS_SCHEMA)
+        row = con.execute(
+            "SELECT 1 FROM ingest_runs WHERE run_date = ?", [today_ordinal]
+        ).fetchone()
+    finally:
+        con.close()
+    return row is not None
+
+
 def unmatched_due(tmdb_id, checked, today_ordinal):
     """Whether a title with no IMDb id is due for another look."""
     interval = UNMATCHED_RECHECK_DAYS + tmdb_id % UNMATCHED_RECHECK_SPREAD
@@ -824,6 +848,11 @@ def main():
         SWEEP == "1" or (SWEEP == "auto" and today.weekday() == SWEEP_WEEKDAY)
     )
     print(f"mode={INGEST_MODE} sweep={sweep} date={today_str}", file=sys.stderr)
+    if SKIP_IF_DONE_TODAY and already_ran_today(today.toordinal()):
+        print(
+            "A run already succeeded today -- backup run not needed.", file=sys.stderr
+        )
+        return
 
     # -- read phase (daily): what we already have --------------------------
     db_titles, unmatched_not_due = (
@@ -900,6 +929,15 @@ def main():
             [t.tconst for t in db_titles if t.tconst not in deleted],
         )
     write_history_and_ratings(con, external, today.toordinal())
+    con.execute(RUNS_SCHEMA)
+    con.execute(
+        "INSERT OR REPLACE INTO ingest_runs VALUES (?, ?, ?)",
+        [
+            today.toordinal(),
+            INGEST_MODE,
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ],
+    )
     con.execute(UNMATCHED_SCHEMA)
     chunked_insert(
         con,

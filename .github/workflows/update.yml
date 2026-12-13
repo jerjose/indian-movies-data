@@ -2,7 +2,12 @@ name: Update Indian Titles Database
 
 on:
   schedule:
-    - cron: "0 2 * * *"  # 2:00 AM UTC daily, buffer past IMDb's observed ~00:30 UTC refresh
+    # 02:17 UTC daily: past IMDb's observed ~00:30 UTC refresh, and off the
+    # top of the hour, when GitHub's scheduler is busiest and most likely
+    # to delay or drop runs.
+    - cron: "17 2 * * *"
+    # Backup: does nothing if the 02:17 run already succeeded today.
+    - cron: "17 8 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -38,6 +43,7 @@ jobs:
           # Scheduled runs have no inputs -> daily with automatic Sunday sweep.
           INGEST_MODE: ${{ github.event.inputs.mode || 'daily' }}
           SWEEP: ${{ github.event.inputs.sweep || 'auto' }}
+          SKIP_IF_DONE_TODAY: ${{ github.event.schedule == '17 8 * * *' && '1' || '0' }}
           # No cap in CI; the script's own default (10) is only a safety net
           # for local runs.
           CANDIDATE_CAP_PER_COMBO: "0"
