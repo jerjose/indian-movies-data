@@ -909,6 +909,20 @@ def main():
     )
     total_titles = con.execute("SELECT COUNT(*) FROM titles").fetchone()[0]
     oldest = con.execute("SELECT MIN(last_enriched) FROM titles").fetchone()[0]
+    # Trial numbers for the digital-release switch: recent movies (the only
+    # ones the addon's digital filter applies to), by what each signal says.
+    trial = con.execute(
+        """
+        SELECT COUNT(*),
+               SUM(ott_released_in_india = 1),
+               SUM(digital_anywhere = 1),
+               SUM(digital_anywhere = 1 AND ott_released_in_india = 0),
+               SUM(digital_anywhere = 0 AND ott_released_in_india = 1)
+        FROM titles
+        WHERE title_type = 'movie' AND release_date >= ? AND release_date <= ?
+        """,
+        [(today - timedelta(days=60)).isoformat(), today_str],
+    ).fetchone()
     con.commit()
     con.close()
     stage_times["Turso write + commit"] = time.monotonic() - stage_start
@@ -930,6 +944,12 @@ def main():
         )
     if oldest:
         print(f"  oldest last_enriched: {date.fromordinal(oldest)}", file=sys.stderr)
+    print(
+        f"  movies released in the last 60 days: {trial[0]} -- digital by release "
+        f"date: {trial[1] or 0}, by JustWatch: {trial[2] or 0}, JustWatch only: "
+        f"{trial[3] or 0}, release date only: {trial[4] or 0}",
+        file=sys.stderr,
+    )
     print(
         f"  requests: TMDB {REQUEST_COUNTS['tmdb']}, MDBList {REQUEST_COUNTS['mdblist']}, "
         "IMDb 1",
