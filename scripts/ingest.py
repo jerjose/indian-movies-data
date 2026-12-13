@@ -90,6 +90,22 @@ SWEEP = os.environ.get("SWEEP", "auto")
 SWEEP_WEEKDAY = 6  # Sunday (date.weekday(): Monday = 0)
 RECENT_WINDOW_DAYS = int(os.environ.get("RECENT_WINDOW_DAYS", "90"))
 DAILY_REFRESH = int(os.environ.get("DAILY_REFRESH", "2500"))
+# TMDB titles with no IMDb id can't become rows (tconst is the key), so
+# without a memory of them every sweep would re-fetch all ~4,700 as "new".
+# Each is re-checked this many days after its last check, plus a spread
+# by tmdb_id so they don't all come due on the same sweep.
+UNMATCHED_RECHECK_DAYS = 30
+UNMATCHED_RECHECK_SPREAD = 28
+UNMATCHED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS unmatched_titles (
+    tmdb_id INTEGER,
+    media_type TEXT,
+    language TEXT,
+    checked INTEGER,   -- date.toordinal() of the last details fetch
+    PRIMARY KEY (tmdb_id, media_type, language)
+) WITHOUT ROWID
+"""
+
 # TMDB's status_code for "The resource you requested could not be found."
 TMDB_NOT_FOUND = 34
 # TMDB's /discover stops at page 500 (20 results/page). A query matching
@@ -564,7 +580,14 @@ def chunked_in(con, sql_template, values, size=500):
         con.execute(sql_template.format(in_=",".join(["?"] * len(chunk))), chunk)
 
 
-def read_db_titles():
+def unmatched_due(tmdb_id, checked, today_ordinal):
+    """Whether a title with no IMDb id is due for another look."""
+    interval = UNMATCHED_RECHECK_DAYS + tmdb_id % UNMATCHED_RECHECK_SPREAD
+    return today_ordinal - checked >= interval
+
+
+def read_db_state(today_ordinal):
+    """(titles we have, keys of no-IMDb-id titles not yet due a recheck)."""
     con = connect()
     try:
         columns = {r[1] for r in con.execute("PRAGMA table_info(titles)").fetchall()}
@@ -573,24 +596,35 @@ def read_db_titles():
         rows = con.execute(
             "SELECT tconst, tmdb_id, title_type, language, last_enriched FROM titles"
         ).fetchall()
+        con.execute(UNMATCHED_SCHEMA)
+        unmatched = con.execute(
+            "SELECT tmdb_id, media_type, language, checked FROM unmatched_titles"
+        ).fetchall()
     finally:
         con.close()
-    return [
+    titles = [
         DbTitle(tconst, tmdb_id, MEDIA_TYPE[title_type], lang, last)
         for tconst, tmdb_id, title_type, lang, last in rows
     ]
+    not_due = {
+        (tmdb_id, mt, lang)
+        for tmdb_id, mt, lang, checked in unmatched
+        if not unmatched_due(tmdb_id, checked, today_ordinal)
+    }
+    return titles, not_due
 
 
 def enrich_all(keys, ratings, today_str, stage_times):
-    """Details for every key -> (rows, keys to remove). A key is removed
-    when TMDB reports the title gone (status_code 34, "resource not
-    found") or its original_language no longer matches the language we
-    filed it under. Any other failure keeps the title as it is.
+    """Details for every key -> (rows, keys to remove, keys with no IMDb
+    id). A key is removed when TMDB reports the title gone (status_code
+    34, "resource not found") or its original_language no longer matches
+    the language we filed it under. Any other failure keeps the title as
+    it is.
     """
     stage_start = time.monotonic()
     keys = sorted(keys)
     print(f"Enriching {len(keys)} titles...", file=sys.stderr)
-    rows, gone, failed = [], [], 0
+    rows, gone, unmatched, failed = [], [], [], 0
     with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
         for i, (key, (details, media_type, language)) in enumerate(
             zip(keys, pool.map(enrich, keys))
@@ -605,6 +639,8 @@ def enrich_all(keys, ratings, today_str, stage_times):
                 row = build_row(details, media_type, language, ratings, today_str)
                 if row:
                     rows.append(row)
+                else:
+                    unmatched.append(key)
             if (i + 1) % 500 == 0:
                 elapsed = time.monotonic() - stage_start
                 print(
@@ -624,7 +660,7 @@ def enrich_all(keys, ratings, today_str, stage_times):
         file=sys.stderr,
     )
     stage_times["enrichment"] = time.monotonic() - stage_start
-    return deduped, gone
+    return deduped, gone, unmatched
 
 
 def table_columns(con, table):
@@ -790,7 +826,9 @@ def main():
     print(f"mode={INGEST_MODE} sweep={sweep} date={today_str}", file=sys.stderr)
 
     # -- read phase (daily): what we already have --------------------------
-    db_titles = read_db_titles() if INGEST_MODE == "daily" else []
+    db_titles, unmatched_not_due = (
+        read_db_state(today.toordinal()) if INGEST_MODE == "daily" else ([], set())
+    )
     known = {db_key(t): t for t in db_titles}
 
     # -- fetch phase: TMDB discovery + IMDb ratings, no DB connection open --
@@ -812,7 +850,12 @@ def main():
             if sweep:
                 print("Sweep: discovering all titles...", file=sys.stderr)
                 swept = discover_keys()
-            new = (recent | swept) - known.keys()
+            # Recent releases are always looked at (a new title usually gets
+            # its IMDb link within days); older no-IMDb-id titles only
+            # when due a recheck.
+            new = (recent - known.keys()) | (
+                swept - known.keys() - recent - unmatched_not_due
+            )
             unseen = sweep_unseen(db_titles, swept | recent) if sweep else set()
             stalest = pick_stalest(db_titles, recent | new | unseen, DAILY_REFRESH)
             to_enrich = recent | new | unseen | {db_key(t) for t in stalest}
@@ -820,7 +863,7 @@ def main():
     print(f"  {len(ratings)} IMDb ratings loaded", file=sys.stderr)
     stage_times["discovery + IMDb ratings"] = time.monotonic() - stage_start
 
-    rows, gone = enrich_all(to_enrich, ratings, today_str, stage_times)
+    rows, gone, unmatched = enrich_all(to_enrich, ratings, today_str, stage_times)
     delete_tconsts = [known[k].tconst for k in gone if k in known]
 
     # MDBList for every title the table will hold after this run.
@@ -857,6 +900,13 @@ def main():
             [t.tconst for t in db_titles if t.tconst not in deleted],
         )
     write_history_and_ratings(con, external, today.toordinal())
+    con.execute(UNMATCHED_SCHEMA)
+    chunked_insert(
+        con,
+        "INSERT OR REPLACE INTO unmatched_titles",
+        [(*key, today.toordinal()) for key in unmatched],
+        4,
+    )
     total_titles = con.execute("SELECT COUNT(*) FROM titles").fetchone()[0]
     oldest = con.execute("SELECT MIN(last_enriched) FROM titles").fetchone()[0]
     con.commit()

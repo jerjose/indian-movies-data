@@ -243,3 +243,37 @@ def test_daily_adds_new_columns_to_an_older_table(env):
     con.close()
     run("daily")
     assert _digital("tt001") == (1, TODAY.toordinal())
+
+
+def test_sweep_does_not_refetch_titles_without_imdb_id(env, monkeypatch):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    tmdb.add("movie", 2, "ml", OLD, None)  # no IMDb id: never a row
+    run("full")
+
+    fetched = []
+    real_get = tmdb.get
+
+    def spy(path, params):
+        if not path.startswith("/discover"):
+            fetched.append(path)
+        return real_get(path, params)
+
+    monkeypatch.setattr(ingest, "tmdb_get", spy)
+    run("daily", sweep="1", DAILY_REFRESH=0)
+    assert "/movie/2" not in fetched  # remembered from the full run
+
+    # Once due, it's looked at again -- and becomes a row if linked by then.
+    con = ingest.connect()
+    con.execute("UPDATE unmatched_titles SET checked = 1")
+    con.commit()
+    tmdb.titles[("movie", 2)]["external_ids"]["imdb_id"] = "tt002"
+    titles = run("daily", sweep="1", DAILY_REFRESH=0)
+    assert "tt002" in titles
+
+
+def test_unmatched_due_spreads_rechecks():
+    assert not ingest.unmatched_due(0, 100, 129)
+    assert ingest.unmatched_due(0, 100, 130)
+    assert not ingest.unmatched_due(5, 100, 134)  # 30 + 5
+    assert ingest.unmatched_due(5, 100, 135)
