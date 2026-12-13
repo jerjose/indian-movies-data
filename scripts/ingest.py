@@ -194,7 +194,11 @@ CREATE TABLE titles_staging (
     tmdb_id INTEGER,             -- for re-fetching details by id
     last_enriched INTEGER,       -- date.toordinal() of the last details fetch
     digital_anywhere INTEGER,    -- JustWatch lists it in any country (sticky)
-    digital_first_seen INTEGER   -- date.toordinal() digital_anywhere first became 1
+    digital_first_seen INTEGER,  -- date.toordinal() of the check where
+                                 -- digital_anywhere went 0 -> 1; NULL if it was
+                                 -- already digital when first checked
+    digital_release_date TEXT    -- earliest TMDB digital/physical release date,
+                                 -- any country (movies; may be in the future)
 );
 """
 
@@ -408,6 +412,18 @@ def has_digital_release_date(details, today):
     return False
 
 
+def earliest_digital_release_date(details):
+    """Earliest TMDB digital (4) or physical (5) release date in any
+    country, as YYYY-MM-DD, or None. May be in the future (announced)."""
+    dates = [
+        rd["release_date"][:10]
+        for country in (details.get("release_dates") or {}).get("results", [])
+        for rd in country.get("release_dates", [])
+        if rd.get("type") in (4, 5) and rd.get("release_date")
+    ]
+    return min(dates) if dates else None
+
+
 WATCH_MONETIZATION_TYPES = ("flatrate", "free", "ads", "rent", "buy")
 
 
@@ -497,6 +513,7 @@ TitleRow = namedtuple(
         "last_enriched",
         "digital_anywhere",
         "digital_first_seen",
+        "digital_release_date",
     ],
 )
 
@@ -546,11 +563,13 @@ def build_row(details, media_type, language, ratings, today):
         tmdb_id=details.get("id"),
         last_enriched=date.fromisoformat(today).toordinal(),
         digital_anywhere=int(has_watch_providers(details)),
-        digital_first_seen=(
-            date.fromisoformat(today).toordinal()
-            if has_watch_providers(details)
-            else None
-        ),
+        # Set only by the upsert, on a 0 -> 1 change between two checks (see
+        # STICKY_UPDATES): a title already digital when first seen gives no
+        # date for when that happened.
+        digital_first_seen=None,
+        digital_release_date=earliest_digital_release_date(details)
+        if media_type == "movie"
+        else None,
     )
 
 
@@ -732,16 +751,24 @@ def add_missing_columns(con):
     for column, col_type in schema_column_types().items():
         if column not in existing:
             con.execute(f"ALTER TABLE titles ADD COLUMN {column} {col_type}")
+    if "digital_release_date" not in existing:
+        # One-time, alongside that column: digital_first_seen used to be set
+        # on a title's first check, so every title already digital got the
+        # day tracking started. Only 0 -> 1 changes count now; clear those.
+        con.execute("UPDATE titles SET digital_first_seen = NULL")
 
 
 # Columns an upsert must not simply overwrite: being digital is sticky (a
 # film doesn't become un-released, and a bad provider-data day shouldn't
-# hide anything), and the first-seen date keeps its earliest value.
+# hide anything); the first-seen date is set once, on the check where a
+# title previously seen as not digital shows up digital. (SET expressions
+# read the row's values from before this update.)
 STICKY_UPDATES = {
     "digital_anywhere": "MAX(COALESCE(titles.digital_anywhere, 0), "
     "excluded.digital_anywhere)",
     "digital_first_seen": "COALESCE(titles.digital_first_seen, "
-    "excluded.digital_first_seen)",
+    "CASE WHEN titles.digital_anywhere = 0 AND excluded.digital_anywhere = 1 "
+    "THEN excluded.last_enriched END)",
 }
 
 
@@ -754,6 +781,8 @@ def write_full(con, rows):
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
     chunked_insert(con, "INSERT INTO titles_staging", rows, len(TitleRow._fields))
+    if table_columns(con, "titles"):
+        add_missing_columns(con)  # so the carry-over below sees migrated values
     if {"digital_anywhere", "digital_first_seen"} <= table_columns(con, "titles"):
         con.execute(
             """
@@ -764,7 +793,10 @@ def write_full(con, rows):
                 digital_first_seen = COALESCE(
                     (SELECT t.digital_first_seen FROM titles t
                      WHERE t.tconst = titles_staging.tconst),
-                    digital_first_seen)
+                    CASE WHEN digital_anywhere = 1 AND (
+                        SELECT t.digital_anywhere FROM titles t
+                        WHERE t.tconst = titles_staging.tconst) = 0
+                    THEN last_enriched END)
             """
         )
     con.execute("DROP TABLE IF EXISTS titles")

@@ -208,14 +208,16 @@ def _digital(tconst):
     return row
 
 
-def test_digital_flag_is_sticky_and_keeps_first_seen(env, monkeypatch):
+def test_digital_first_seen_only_on_a_change(env, monkeypatch):
     tmdb, _imdb, run = env
-    tmdb.add("movie", 1, "ml", RECENT, "tt001", providers=True)
+    tmdb.add(
+        "movie", 1, "ml", RECENT, "tt001", providers=True
+    )  # digital at first sight
+    tmdb.add("movie", 2, "ml", RECENT, "tt002")  # not digital yet
     run("full")
-    assert _digital("tt001") == (1, TODAY.toordinal())
+    assert _digital("tt001") == (1, None)  # no date: we don't know when
+    assert _digital("tt002") == (0, None)
 
-    # A later day: providers vanish from TMDB's data. Still digital, date kept.
-    tmdb.titles[("movie", 1)]["watch/providers"] = {"results": {}}
     later = TODAY + timedelta(days=3)
 
     class LaterDate(date):
@@ -224,25 +226,33 @@ def test_digital_flag_is_sticky_and_keeps_first_seen(env, monkeypatch):
             return cls(later.year, later.month, later.day)
 
     monkeypatch.setattr(ingest, "date", LaterDate)
+    tmdb.titles[("movie", 2)]["watch/providers"] = {
+        "results": {"US": {"flatrate": [{"provider_id": 8}]}}
+    }
+    tmdb.titles[("movie", 1)]["watch/providers"] = {"results": {}}  # vanishes
     run("daily")
-    assert _digital("tt001") == (1, TODAY.toordinal())
+    assert _digital("tt002") == (1, later.toordinal())  # went digital: dated
+    assert _digital("tt001") == (1, None)  # sticky
 
-    # A full rebuild carries both over too.
-    run("full")
-    assert _digital("tt001") == (1, TODAY.toordinal())
+    run("full")  # a rebuild keeps both
+    assert _digital("tt002") == (1, later.toordinal())
+    assert _digital("tt001") == (1, None)
 
 
-def test_daily_adds_new_columns_to_an_older_table(env):
+def test_daily_adds_new_columns_and_clears_bootstrap_first_seen(env):
     tmdb, _imdb, run = env
     tmdb.add("movie", 1, "ml", OLD, "tt001", providers=True)
     run("full")
     con = ingest.connect()
-    con.execute("ALTER TABLE titles DROP COLUMN digital_first_seen")
-    con.execute("ALTER TABLE titles DROP COLUMN digital_anywhere")
+    # An older table: no digital_release_date, and first_seen set at first sight.
+    con.execute("ALTER TABLE titles DROP COLUMN digital_release_date")
+    con.execute("UPDATE titles SET digital_first_seen = 5")
     con.commit()
     con.close()
     run("daily")
-    assert _digital("tt001") == (1, TODAY.toordinal())
+    assert _digital("tt001") == (1, None)
+    con = ingest.connect()
+    assert "digital_release_date" in ingest.table_columns(con, "titles")
 
 
 def test_sweep_does_not_refetch_titles_without_imdb_id(env, monkeypatch):

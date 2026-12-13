@@ -273,7 +273,7 @@ def test_title_row_field_count_matches_insert_placeholders():
     # SCHEMA/the INSERT statement in main() both assume this many columns
     # in this order -- if TitleRow's fields ever drift from that, this
     # catches it instead of a silent column-misalignment at write time.
-    assert len(ingest.TitleRow._fields) == 27
+    assert len(ingest.TitleRow._fields) == 28
 
 
 # -- MDBList external ratings -------------------------------------------------
@@ -361,3 +361,27 @@ def test_has_watch_providers_false_when_only_links_or_empty():
     assert ingest.has_watch_providers({"watch/providers": {"results": {}}}) is False
     details = {"watch/providers": {"results": {"IN": {"link": "x", "flatrate": []}}}}
     assert ingest.has_watch_providers(details) is False
+
+
+def test_earliest_digital_release_date_any_country():
+    details = {
+        "release_dates": {
+            "results": [
+                {
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        {"type": 4, "release_date": "2026-03-01T00:00:00Z"},
+                        {"type": 3, "release_date": "2026-01-01T00:00:00Z"},
+                    ],
+                },
+                {
+                    "iso_3166_1": "IN",
+                    "release_dates": [
+                        {"type": 4, "release_date": "2026-02-10T00:00:00Z"},
+                    ],
+                },
+            ]
+        }
+    }
+    assert ingest.earliest_digital_release_date(details) == "2026-02-10"
+    assert ingest.earliest_digital_release_date({}) is None
