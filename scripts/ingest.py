@@ -24,9 +24,14 @@ with anyone else. Running the fetch on GitHub Actions instead of locally
 doesn't change that: what matters is where the *output* ends up (a private
 DB only this app reads), not which machine did the computing.
 
-No candidate cap -- this runs once a day as a GitHub Actions job, not live
-per request, so it pulls everything TMDB has for each (type, language)
-combination.
+Two modes (INGEST_MODE). "full" discovers and enriches everything
+(~27k TMDB requests) and rebuilds the titles table atomically -- the
+first run, or recovery. "daily" (the scheduled run) updates in place for
+~3k requests: IMDb ratings for every title from the one ratings file,
+new and recent releases (RECENT_WINDOW_DAYS), the DAILY_REFRESH titles
+refreshed longest ago (a full cycle every ~10 days), and on Sundays a
+complete discovery sweep that adds old titles newly on TMDB and checks
+titles discovery no longer returns.
 """
 
 import csv
@@ -37,13 +42,14 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 
 import libsql
 
@@ -71,6 +77,39 @@ CONCURRENT_BATCH_SIZE = 8
 # for running this script locally without setting the env var at all.
 CANDIDATE_CAP_PER_COMBO = int(os.environ.get("CANDIDATE_CAP_PER_COMBO", "10")) or None
 IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
+
+# Run modes. "full" rebuilds the titles table from a complete discovery +
+# enrichment pass (first run, or recovery). "daily" updates in place:
+# IMDb ratings for every title, new and recent releases, the
+# DAILY_REFRESH titles refreshed longest ago, and -- on sweep days -- a
+# complete discovery pass to find old titles newly added to TMDB and
+# titles that have disappeared from it.
+INGEST_MODE = os.environ.get("INGEST_MODE", "daily")
+# "auto" sweeps on SWEEP_WEEKDAY; "1" / "0" force it on / off.
+SWEEP = os.environ.get("SWEEP", "auto")
+SWEEP_WEEKDAY = 6  # Sunday (date.weekday(): Monday = 0)
+RECENT_WINDOW_DAYS = int(os.environ.get("RECENT_WINDOW_DAYS", "90"))
+DAILY_REFRESH = int(os.environ.get("DAILY_REFRESH", "2500"))
+# TMDB's status_code for "The resource you requested could not be found."
+TMDB_NOT_FOUND = 34
+# TMDB's /discover stops at page 500 (20 results/page). A query matching
+# more than this is split into date ranges until each half fits -- Hindi
+# movies hit this cap and silently lost everything past 10,000.
+DISCOVER_RESULT_CAP = 10000
+DISCOVER_DATE_PARAM = {"movie": "primary_release_date", "tv": "first_air_date"}
+DISCOVER_DATE_MIN = date(1870, 1, 1)
+TITLE_TYPE = {"movie": "movie", "tv": "series"}
+MEDIA_TYPE = {v: k for k, v in TITLE_TYPE.items()}
+
+# Request counters for the run summary (enrich runs in threads).
+REQUEST_COUNTS = {"tmdb": 0, "mdblist": 0}
+_request_counts_lock = threading.Lock()
+
+
+def count_request(service):
+    with _request_counts_lock:
+        REQUEST_COUNTS[service] += 1
+
 
 # MDBList aggregates other sites' ratings by IMDb id. One batch request
 # takes up to 200 ids and counts as a single request against the account's
@@ -121,7 +160,9 @@ CREATE TABLE titles_staging (
     directors TEXT,         -- JSON array -- movie directors, or series creators
     trailer_key TEXT,       -- YouTube video key, nullable
     number_of_seasons INTEGER,   -- series only, NULL for movies
-    number_of_episodes INTEGER   -- series only, NULL for movies
+    number_of_episodes INTEGER,  -- series only, NULL for movies
+    tmdb_id INTEGER,             -- for re-fetching details by id
+    last_enriched INTEGER        -- date.toordinal() of the last details fetch
 );
 """
 
@@ -143,6 +184,7 @@ def curl_get(url, binary=False, retries=15):
 
 
 def tmdb_get(path, params):
+    count_request("tmdb")
     params = dict(params, api_key=TMDB_KEY)
     url = f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(params)}"
     return json.loads(curl_get(url))
@@ -164,6 +206,7 @@ def parse_mdblist_item(item):
 
 
 def mdblist_batch(kind, tconsts):
+    count_request("mdblist")
     url = (
         MDBLIST_URL.format(kind=kind)
         + "?"
@@ -209,26 +252,76 @@ def fetch_external_ratings(rows):
     return results, requests_made
 
 
-def fetch_all_candidates(media_type, language):
-    results = []
-    page = 1
-    while True:
-        data = tmdb_get(
-            f"/discover/{media_type}",
-            {"with_original_language": language, "page": page, "include_adult": "true"},
+def discover_page(media_type, language, page, gte=None, lte=None):
+    params = {
+        "with_original_language": language,
+        "page": page,
+        "include_adult": "true",
+    }
+    date_param = DISCOVER_DATE_PARAM[media_type]
+    if gte:
+        params[f"{date_param}.gte"] = gte.isoformat()
+    if lte:
+        params[f"{date_param}.lte"] = lte.isoformat()
+    return tmdb_get(f"/discover/{media_type}", params)
+
+
+def split_date_range(gte, lte):
+    """Two halves of [gte, lte], or None if it can't be split further."""
+    if (lte - gte).days < 1:
+        return None
+    mid = gte + (lte - gte) // 2
+    return (gte, mid), (mid + timedelta(days=1), lte)
+
+
+def discover(media_type, language, gte=None, lte=None):
+    """Every TMDB result for one (type, language), optionally within a
+    release-date range. A query matching more than DISCOVER_RESULT_CAP is
+    split into date halves, recursively, since TMDB serves at most 500
+    pages. Unbounded queries also return undated titles; once a query has
+    to be split, undated titles for that combo can't be reached by
+    discovery (date filters exclude them) -- they're logged, and existing
+    ones still get refreshed by id.
+    """
+    first = discover_page(media_type, language, 1, gte, lte)
+    total = first.get("total_results", 0)
+    if total > DISCOVER_RESULT_CAP:
+        halves = split_date_range(
+            gte or DISCOVER_DATE_MIN, lte or date.today() + timedelta(days=3650)
         )
-        batch = data.get("results", [])
-        if not batch:
-            break
-        results.extend(batch)
+        if halves:
+            if gte is None and lte is None:
+                print(
+                    f"  {media_type}/{language}: {total} results > cap, "
+                    "splitting by date (undated titles not reachable)",
+                    file=sys.stderr,
+                )
+            return [r for half in halves for r in discover(media_type, language, *half)]
+    results = list(first.get("results", []))
+    total_pages = min(first.get("total_pages", 1), DISCOVER_RESULT_CAP // 20)
+    for page in range(2, total_pages + 1):
         if CANDIDATE_CAP_PER_COMBO and len(results) >= CANDIDATE_CAP_PER_COMBO:
-            return results[:CANDIDATE_CAP_PER_COMBO]
-        total_pages = data.get("total_pages", page)
-        if page >= total_pages:
             break
-        page += 1
+        results.extend(
+            discover_page(media_type, language, page, gte, lte).get("results", [])
+        )
         time.sleep(0.2)
+    if CANDIDATE_CAP_PER_COMBO:
+        results = results[:CANDIDATE_CAP_PER_COMBO]
     return results
+
+
+def discover_keys(gte=None, lte=None):
+    """(tmdb_id, media_type, language) for every combo, deduplicated."""
+    combos = [(mt, lang) for mt in MEDIA_TYPES for lang in LANGUAGES]
+    keys = set()
+    with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
+        for (mt, lang), results in zip(
+            combos, pool.map(lambda c: discover(*c, gte, lte), combos)
+        ):
+            print(f"  {mt}/{lang}: found {len(results)}", file=sys.stderr)
+            keys.update((r["id"], mt, lang) for r in results)
+    return keys
 
 
 def enrich(args):
@@ -329,6 +422,8 @@ TitleRow = namedtuple(
         "trailer_key",
         "number_of_seasons",
         "number_of_episodes",
+        "tmdb_id",
+        "last_enriched",
     ],
 )
 
@@ -375,167 +470,194 @@ def build_row(details, media_type, language, ratings, today):
         number_of_episodes=details.get("number_of_episodes")
         if media_type != "movie"
         else None,
+        tmdb_id=details.get("id"),
+        last_enriched=date.fromisoformat(today).toordinal(),
     )
 
 
-def main():
-    # Per-stage wall-clock timing, printed as a summary at the end -- lets
-    # a slow run be diagnosed from its own output instead of guessing
-    # which stage ate the time (how the votes_history stall above went
-    # unnoticed for so long: no stage was ever timed).
-    stage_times = {}
-    run_start = time.monotonic()
+# One title as the daily run sees it in the database.
+DbTitle = namedtuple(
+    "DbTitle",
+    ["tconst", "tmdb_id", "media_type", "language", "last_enriched"],
+)
 
-    candidates = []
-    seen = set()
 
-    # The IMDb ratings download (one big file fetch) and the 6 TMDB
-    # discovery combos below are all fully independent of each other --
-    # running them one after another just serializes I/O-bound waits
-    # that could overlap. Same pool as the enrich() step further down.
+def db_key(t):
+    return (t.tmdb_id, t.media_type, t.language)
+
+
+def pick_stalest(titles, exclude_keys, n):
+    """The n titles refreshed longest ago, skipping ones already being
+    fetched this run. Never-refreshed (NULL) sorts first; ties by tconst
+    so the order is stable across runs.
+    """
+    candidates = [t for t in titles if db_key(t) not in exclude_keys]
+    candidates.sort(key=lambda t: (t.last_enriched or 0, t.tconst))
+    return candidates[:n]
+
+
+def sweep_unseen(titles, seen_keys):
+    """Keys of titles the sweep's discovery didn't return. Not deleted on
+    that alone: discovery can't reach some titles that still exist (e.g.
+    undated ones in a combo that had to be split by date). They're
+    fetched directly instead, and deleted only if TMDB says they're gone
+    or their language changed.
+    """
+    return {db_key(t) for t in titles if db_key(t) not in seen_keys}
+
+
+CHUNK_SIZE = 1000
+
+
+def connect():
+    return libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+
+
+def chunked_insert(con, sql_prefix, rows, width, suffix=""):
+    """One multi-row INSERT per CHUNK_SIZE rows. executemany sends one
+    network round-trip per row over Turso's remote Hrana protocol
+    (measured ~67ms/row, which made a full write take 2+ hours); a
+    multi-row INSERT is one round-trip per chunk (~1ms/row).
+    """
+    placeholders = "(" + ",".join(["?"] * width) + ")"
+    for i in range(0, len(rows), CHUNK_SIZE):
+        chunk = rows[i : i + CHUNK_SIZE]
+        sql = f"{sql_prefix} VALUES {','.join([placeholders] * len(chunk))} {suffix}"
+        con.execute(sql, [v for row in chunk for v in row])
+
+
+def chunked_in(con, sql_template, values, size=500):
+    """Run sql_template (containing one "{in}" placeholder list) over
+    values in chunks, to stay well under SQLite's bound-parameter limit.
+    """
+    for i in range(0, len(values), size):
+        chunk = values[i : i + size]
+        con.execute(sql_template.format(in_=",".join(["?"] * len(chunk))), chunk)
+
+
+def read_db_titles():
+    con = connect()
+    try:
+        columns = {r[1] for r in con.execute("PRAGMA table_info(titles)").fetchall()}
+        if "tmdb_id" not in columns:
+            sys.exit("titles has no tmdb_id column -- run once with INGEST_MODE=full")
+        rows = con.execute(
+            "SELECT tconst, tmdb_id, title_type, language, last_enriched FROM titles"
+        ).fetchall()
+    finally:
+        con.close()
+    return [
+        DbTitle(tconst, tmdb_id, MEDIA_TYPE[title_type], lang, last)
+        for tconst, tmdb_id, title_type, lang, last in rows
+    ]
+
+
+def enrich_all(keys, ratings, today_str, stage_times):
+    """Details for every key -> (rows, keys to remove). A key is removed
+    when TMDB reports the title gone (status_code 34, "resource not
+    found") or its original_language no longer matches the language we
+    filed it under. Any other failure keeps the title as it is.
+    """
     stage_start = time.monotonic()
+    keys = sorted(keys)
+    print(f"Enriching {len(keys)} titles...", file=sys.stderr)
+    rows, gone, failed = [], [], 0
     with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
-        ratings_future = pool.submit(fetch_imdb_ratings)
-
-        print("Discovering candidates...", file=sys.stderr)
-        combos = [(mt, lang) for mt in MEDIA_TYPES for lang in LANGUAGES]
-
-        def _timed_fetch(combo):
-            t0 = time.monotonic()
-            results = fetch_all_candidates(*combo)
-            return results, time.monotonic() - t0
-
-        discover_results = pool.map(_timed_fetch, combos)
-        for (media_type, language), (results, elapsed) in zip(combos, discover_results):
-            print(
-                f"  {media_type}/{language}: found {len(results)} ({elapsed:.1f}s)",
-                file=sys.stderr,
-            )
-            for r in results:
-                key = (r["id"], media_type, language)
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(key)
-
-        print(f"Total unique candidates: {len(candidates)}", file=sys.stderr)
-
-        ratings = ratings_future.result()
-        print(f"  loaded {len(ratings)} rated titles from IMDb", file=sys.stderr)
-    stage_times["discovery + ratings download (overlapped)"] = (
-        time.monotonic() - stage_start
-    )
-
-    # Computed once, not per movie candidate inside is_ott_released_in_india
-    # -- it's the same value (today's date) for the whole run.
-    today = time.strftime("%Y-%m-%d")
-
-    stage_start = time.monotonic()
-    print("Enriching (details + external_ids + release_dates)...", file=sys.stderr)
-    rows = []
-    with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
-        for i, (details, media_type, language) in enumerate(
-            pool.map(enrich, candidates)
+        for i, (key, (details, media_type, language)) in enumerate(
+            zip(keys, pool.map(enrich, keys))
         ):
-            if details is not None:
-                row = build_row(details, media_type, language, ratings, today)
+            if details is None:
+                failed += 1
+            elif details.get("status_code") == TMDB_NOT_FOUND:
+                gone.append(key)
+            elif details.get("original_language") not in (None, language):
+                gone.append(key)
+            else:
+                row = build_row(details, media_type, language, ratings, today_str)
                 if row:
                     rows.append(row)
             if (i + 1) % 500 == 0:
                 elapsed = time.monotonic() - stage_start
-                rate = (i + 1) / elapsed if elapsed > 0 else 0
                 print(
-                    f"  enriched {i + 1}/{len(candidates)} ({rate:.1f}/s)",
+                    f"  enriched {i + 1}/{len(keys)} ({(i + 1) / elapsed:.1f}/s)",
                     file=sys.stderr,
                 )
-    stage_times["enrichment"] = time.monotonic() - stage_start
-
-    print(f"Final rows (matched to an IMDb id): {len(rows)}", file=sys.stderr)
-
-    # The discovery dedup above keys on (tmdb_id, media_type, language), but
-    # tconst (IMDb id) is the table's primary key -- two different TMDB
-    # entries (e.g. a title mis-tagged under two language combos, or a
-    # duplicate TMDB listing for the same film) can still resolve to the
-    # same tconst via external_ids, which executemany below would reject
-    # with a UNIQUE constraint violation. Dedup by tconst here, keeping the
-    # first occurrence.
-    seen_tconst = set()
-    deduped_rows = []
+    # Two TMDB entries can resolve to the same IMDb id; tconst is the
+    # primary key, so keep the first.
+    seen, deduped = set(), []
     for row in rows:
-        if row.tconst not in seen_tconst:
-            seen_tconst.add(row.tconst)
-            deduped_rows.append(row)
-    if len(deduped_rows) != len(rows):
-        print(
-            f"  dropped {len(rows) - len(deduped_rows)} duplicate tconst rows",
-            file=sys.stderr,
-        )
-    rows = deduped_rows
+        if row.tconst not in seen:
+            seen.add(row.tconst)
+            deduped.append(row)
+    print(
+        f"  {len(deduped)} rows, {len(rows) - len(deduped)} duplicate tconsts dropped, "
+        f"{failed} failed, {len(gone)} gone or language changed",
+        file=sys.stderr,
+    )
+    stage_times["enrichment"] = time.monotonic() - stage_start
+    return deduped, gone
 
-    # Fetched before opening the Turso connection, not alongside the
-    # external_ratings write below: the fetch takes minutes, and Turso
-    # drops a connection left idle that long ("stream not found"), which
-    # failed the whole run at the final commit.
-    external = []
-    if MDBLIST_KEY:
-        stage_start = time.monotonic()
-        print("Fetching external ratings (MDBList)...", file=sys.stderr)
-        external, requests_made = fetch_external_ratings(rows)
-        print(
-            f"  {len(external)} titles rated, {requests_made} requests",
-            file=sys.stderr,
-        )
-        stage_times["external ratings fetch"] = time.monotonic() - stage_start
-    else:
-        print("MDBLIST_KEY not set, skipping external ratings", file=sys.stderr)
 
-    stage_start = time.monotonic()
-    print("Writing to Turso...", file=sys.stderr)
-    con = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+def write_full(con, rows):
+    """Atomic rebuild: fill a staging table, then drop the live table and
+    rename staging over it -- the addon sees either the whole old table
+    or the whole new one, never a half-written state.
+    """
     con.execute("DROP TABLE IF EXISTS titles_staging")
     con.execute(SCHEMA)
-    # executemany sends one network round-trip per row over Turso's remote
-    # Hrana protocol -- measured at ~67ms/row, which is what actually made
-    # the full ~20k-row write take 2+ hours (not a hang). A single
-    # multi-row INSERT per chunk is one round-trip regardless of row
-    # count: the same measurement showed ~1ms/row, a ~65x difference.
-    placeholders = "(" + ",".join(["?"] * len(TitleRow._fields)) + ")"
-    chunk_size = 1000
-    for i in range(0, len(rows), chunk_size):
-        chunk = rows[i : i + chunk_size]
-        sql = (
-            f"INSERT INTO titles_staging VALUES {','.join([placeholders] * len(chunk))}"
-        )
-        params = [v for row in chunk for v in row]
-        con.execute(sql, params)
-        print(f"  wrote {min(i + chunk_size, len(rows))}/{len(rows)}", file=sys.stderr)
-    # Atomic swap: build fully into the staging table above (the slow
-    # part), then drop the old live table and rename staging over it in
-    # one go -- the addon's live queries see either the fully-old table
-    # or the fully-new one, never a half-replaced state.
+    chunked_insert(con, "INSERT INTO titles_staging", rows, len(TitleRow._fields))
     con.execute("DROP TABLE IF EXISTS titles")
     con.execute("ALTER TABLE titles_staging RENAME TO titles")
     con.execute(
-        "CREATE INDEX IF NOT EXISTS idx_titles_query ON titles(title_type, language, release_date)"
-    )
-    stage_times["titles write (staging + swap + index)"] = (
-        time.monotonic() - stage_start
+        "CREATE INDEX IF NOT EXISTS idx_titles_query "
+        "ON titles(title_type, language, release_date)"
     )
 
-    stage_start = time.monotonic()
-    # votes_history accumulates across days (never dropped/replaced like
-    # titles) -- the addon's Trending catalog needs it to compute real
-    # vote velocity (today's count vs ~7 days ago), which release-date age
-    # alone can't capture: an old film suddenly resurging in interest
-    # would otherwise be invisible to a release-date-based "trending".
-    #
-    # snapshot_date is stored as an INTEGER day-ordinal (Python's
-    # date.toordinal(), a plain monotonic day count) rather than an ISO
-    # text string -- smaller per-row storage and faster range comparisons
-    # than comparing date strings. WITHOUT ROWID: this table is a pure
-    # composite-key lookup with no need for SQLite's implicit rowid, so
-    # skipping it stores rows directly in the primary-key b-tree instead
-    # of a separate rowid index -- more compact at the row counts this
-    # grows to (titles x retention days).
+
+def write_daily(con, rows, delete_tconsts, ratings, db_tconsts):
+    cols = TitleRow._fields
+    update_set = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "tconst")
+    chunked_insert(
+        con,
+        f"INSERT INTO titles ({', '.join(cols)})",
+        rows,
+        len(cols),
+        suffix=f"ON CONFLICT(tconst) DO UPDATE SET {update_set}",
+    )
+    chunked_in(con, "DELETE FROM titles WHERE tconst IN ({in_})", delete_tconsts)
+    chunked_in(
+        con, "DELETE FROM external_ratings WHERE tconst IN ({in_})", delete_tconsts
+    )
+
+    # IMDb rating/votes for every title, from today's ratings file -- the
+    # one thing refreshed daily for the whole catalog (1 download).
+    refreshed = {row.tconst for row in rows}
+    fresh = [
+        (t, *ratings[t]) for t in db_tconsts if t in ratings and t not in refreshed
+    ]
+    con.execute("DROP TABLE IF EXISTS imdb_ratings_stage")
+    con.execute(
+        "CREATE TABLE imdb_ratings_stage "
+        "(tconst TEXT PRIMARY KEY, average_rating REAL, num_votes INTEGER)"
+    )
+    chunked_insert(con, "INSERT INTO imdb_ratings_stage", fresh, 3)
+    con.execute(
+        """
+        UPDATE titles SET
+            average_rating = (SELECT s.average_rating FROM imdb_ratings_stage s
+                              WHERE s.tconst = titles.tconst),
+            num_votes = (SELECT s.num_votes FROM imdb_ratings_stage s
+                         WHERE s.tconst = titles.tconst)
+        WHERE tconst IN (SELECT tconst FROM imdb_ratings_stage)
+        """
+    )
+    con.execute("DROP TABLE imdb_ratings_stage")
+
+
+def write_history_and_ratings(con, external, today_ordinal):
+    # votes_history accumulates across days for the addon's Trending
+    # catalog (vote velocity). One snapshot per title per day, taken from
+    # titles after today's updates; ~33 days kept.
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS votes_history (
@@ -547,70 +669,143 @@ def main():
         ) WITHOUT ROWID
         """
     )
-    # Retention cleanup scans by snapshot_date, not tconst (the primary
-    # key's leading column) -- a secondary index keeps that a range scan
-    # instead of a full table scan as this grows to ~titles x 30 days.
     con.execute(
-        "CREATE INDEX IF NOT EXISTS idx_votes_history_date ON votes_history(snapshot_date)"
+        "CREATE INDEX IF NOT EXISTS idx_votes_history_date "
+        "ON votes_history(snapshot_date)"
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO votes_history "
+        "SELECT tconst, ?, num_votes, tmdb_vote_count FROM titles "
+        "WHERE num_votes IS NOT NULL OR tmdb_vote_count IS NOT NULL",
+        [today_ordinal],
+    )
+    con.execute(
+        "DELETE FROM votes_history WHERE snapshot_date < ?", [today_ordinal - 33]
     )
 
-    today_ordinal = date.today().toordinal()
-    # Keep a title's snapshot if it has *either* an IMDb or a TMDB vote
-    # count -- a title missing one shouldn't be dropped from history
-    # entirely just because the other source hasn't caught up yet.
-    history_rows = [
-        (r.tconst, today_ordinal, r.num_votes, r.tmdb_vote_count)
-        for r in rows
-        if r.num_votes is not None or r.tmdb_vote_count is not None
-    ]
-    # Same executemany pitfall as the titles write above: one network
-    # round-trip per row over Turso's remote Hrana protocol. A single
-    # multi-row INSERT per chunk avoids it.
-    history_placeholders = "(?, ?, ?, ?)"
-    print("Writing votes_history...", file=sys.stderr)
-    for i in range(0, len(history_rows), chunk_size):
-        chunk = history_rows[i : i + chunk_size]
-        sql = (
-            "INSERT OR REPLACE INTO votes_history VALUES "
-            f"{','.join([history_placeholders] * len(chunk))}"
-        )
-        params = [v for row in chunk for v in row]
-        con.execute(sql, params)
-        print(
-            f"  wrote {min(i + chunk_size, len(history_rows))}/{len(history_rows)}",
-            file=sys.stderr,
-        )
-    # Retention: 30 days of history, plus a small buffer so a missed/late
-    # run doesn't leave a gap with nothing to compare against for the
-    # addon's 7-day trending lookback.
-    retention_cutoff = today_ordinal - 33
-    con.execute("DELETE FROM votes_history WHERE snapshot_date < ?", [retention_cutoff])
-    stage_times["votes_history write + retention"] = time.monotonic() - stage_start
-
-    stage_start = time.monotonic()
-    # external_ratings persists across runs (upserted, never dropped like
-    # titles), so a skipped or partial MDBList fetch leaves the previous
-    # ratings in place. Created even without a key: the addon LEFT JOINs
-    # it, and the join needs the table to exist.
+    # external_ratings persists across runs (upserted), so a skipped or
+    # partial MDBList fetch keeps the previous ratings. Created even
+    # without a key: the addon LEFT JOINs it.
     con.execute(EXTERNAL_RATINGS_SCHEMA)
-    ext_placeholders = "(" + ",".join(["?"] * (len(EXTERNAL_RATING_COLUMNS) + 2)) + ")"
-    for i in range(0, len(external), chunk_size):
-        chunk = external[i : i + chunk_size]
-        sql = (
-            "INSERT OR REPLACE INTO external_ratings VALUES "
-            f"{','.join([ext_placeholders] * len(chunk))}"
-        )
-        con.execute(sql, [v for row in chunk for v in (*row, today_ordinal)])
+    chunked_insert(
+        con,
+        "INSERT OR REPLACE INTO external_ratings",
+        [(*row, today_ordinal) for row in external],
+        len(EXTERNAL_RATING_COLUMNS) + 2,
+    )
 
+
+def main():
+    if INGEST_MODE not in ("full", "daily"):
+        sys.exit(f"INGEST_MODE must be full or daily, not {INGEST_MODE!r}")
+    stage_times = {}
+    run_start = time.monotonic()
+    today = date.today()
+    today_str = today.isoformat()
+    sweep = INGEST_MODE == "daily" and (
+        SWEEP == "1" or (SWEEP == "auto" and today.weekday() == SWEEP_WEEKDAY)
+    )
+    print(f"mode={INGEST_MODE} sweep={sweep} date={today_str}", file=sys.stderr)
+
+    # -- read phase (daily): what we already have --------------------------
+    db_titles = read_db_titles() if INGEST_MODE == "daily" else []
+    known = {db_key(t): t for t in db_titles}
+
+    # -- fetch phase: TMDB discovery + IMDb ratings, no DB connection open --
+    stage_start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ratings_future = pool.submit(fetch_imdb_ratings)
+        if INGEST_MODE == "full":
+            print("Discovering all titles...", file=sys.stderr)
+            to_enrich = discover_keys()
+            recent = new = unseen = set()
+            stalest = []
+        else:
+            print(
+                f"Discovering releases from the last {RECENT_WINDOW_DAYS} days...",
+                file=sys.stderr,
+            )
+            recent = discover_keys(today - timedelta(days=RECENT_WINDOW_DAYS), today)
+            swept = set()
+            if sweep:
+                print("Sweep: discovering all titles...", file=sys.stderr)
+                swept = discover_keys()
+            new = (recent | swept) - known.keys()
+            unseen = sweep_unseen(db_titles, swept | recent) if sweep else set()
+            stalest = pick_stalest(db_titles, recent | new | unseen, DAILY_REFRESH)
+            to_enrich = recent | new | unseen | {db_key(t) for t in stalest}
+        ratings = ratings_future.result()
+    print(f"  {len(ratings)} IMDb ratings loaded", file=sys.stderr)
+    stage_times["discovery + IMDb ratings"] = time.monotonic() - stage_start
+
+    rows, gone = enrich_all(to_enrich, ratings, today_str, stage_times)
+    delete_tconsts = [known[k].tconst for k in gone if k in known]
+
+    # MDBList for every title the table will hold after this run.
+    deleted = set(delete_tconsts)
+    rated_titles = {row.tconst: row.title_type for row in rows}
+    for t in db_titles:
+        if t.tconst not in deleted:
+            rated_titles.setdefault(t.tconst, TITLE_TYPE[t.media_type])
+    external = []
+    if MDBLIST_KEY:
+        stage_start = time.monotonic()
+        print("Fetching external ratings (MDBList)...", file=sys.stderr)
+        RatedTitle = namedtuple("RatedTitle", ["tconst", "title_type"])
+        external, _ = fetch_external_ratings(
+            [RatedTitle(t, tt) for t, tt in rated_titles.items()]
+        )
+        print(f"  {len(external)} titles rated", file=sys.stderr)
+        stage_times["MDBList fetch"] = time.monotonic() - stage_start
+    else:
+        print("MDBLIST_KEY not set, skipping external ratings", file=sys.stderr)
+
+    # -- write phase: one connection, opened only now ----------------------
+    stage_start = time.monotonic()
+    print("Writing to Turso...", file=sys.stderr)
+    con = connect()
+    if INGEST_MODE == "full":
+        write_full(con, rows)
+    else:
+        write_daily(
+            con,
+            rows,
+            delete_tconsts,
+            ratings,
+            [t.tconst for t in db_titles if t.tconst not in deleted],
+        )
+    write_history_and_ratings(con, external, today.toordinal())
+    total_titles = con.execute("SELECT COUNT(*) FROM titles").fetchone()[0]
+    oldest = con.execute("SELECT MIN(last_enriched) FROM titles").fetchone()[0]
     con.commit()
     con.close()
-    stage_times["external ratings write + commit"] = time.monotonic() - stage_start
+    stage_times["Turso write + commit"] = time.monotonic() - stage_start
 
-    print("\nTiming summary:", file=sys.stderr)
+    existing = {t.tconst for t in db_titles}
+    added = sum(1 for row in rows if row.tconst not in existing)
+    print("\nSummary:", file=sys.stderr)
+    print(f"  mode: {INGEST_MODE}{' + sweep' if sweep else ''}", file=sys.stderr)
+    print(
+        f"  titles: {total_titles} total, +{added} added, "
+        f"{len(rows) - added} refreshed, {len(delete_tconsts)} removed",
+        file=sys.stderr,
+    )
+    if INGEST_MODE == "daily":
+        print(
+            f"  enriched: {len(recent)} recent, {len(new)} new, "
+            f"{len(unseen)} sweep-unseen, {len(stalest)} stalest",
+            file=sys.stderr,
+        )
+    if oldest:
+        print(f"  oldest last_enriched: {date.fromordinal(oldest)}", file=sys.stderr)
+    print(
+        f"  requests: TMDB {REQUEST_COUNTS['tmdb']}, MDBList {REQUEST_COUNTS['mdblist']}, "
+        "IMDb 1",
+        file=sys.stderr,
+    )
     for label, elapsed in stage_times.items():
         print(f"  {label}: {elapsed:.1f}s", file=sys.stderr)
     print(f"  TOTAL: {time.monotonic() - run_start:.1f}s", file=sys.stderr)
-
     print("Done.")
 
 

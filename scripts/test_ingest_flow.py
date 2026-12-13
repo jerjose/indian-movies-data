@@ -1,0 +1,186 @@
+"""End-to-end test of ingest.main() in full and daily modes against a
+local SQLite file (libsql opens local paths), with TMDB, IMDb and MDBList
+replaced by fakes. Checks the SQL and the bookkeeping, not the APIs.
+"""
+
+import os
+import sys
+from datetime import date, timedelta
+
+os.environ.setdefault("TMDB_KEY", "test-key")
+os.environ.setdefault("TURSO_DATABASE_URL", "libsql://test.example")
+os.environ.setdefault("TURSO_AUTH_TOKEN", "test-token")
+
+sys.path.insert(0, os.path.dirname(__file__))
+import ingest
+import libsql
+import pytest
+
+TODAY = date.today()
+OLD = "2001-05-01"
+RECENT = (TODAY - timedelta(days=10)).isoformat()
+
+
+class FakeTmdb:
+    """A tiny TMDB: titles keyed by (media_type, tmdb_id)."""
+
+    def __init__(self):
+        self.titles = {}
+
+    def add(self, media_type, tmdb_id, language, release_date, imdb_id, **extra):
+        self.titles[(media_type, tmdb_id)] = {
+            "id": tmdb_id,
+            "original_language": language,
+            "release_date" if media_type == "movie" else "first_air_date": release_date,
+            "title" if media_type == "movie" else "name": f"Title {tmdb_id}",
+            "external_ids": {"imdb_id": imdb_id},
+            "vote_average": 7.0,
+            "vote_count": 100,
+            **extra,
+        }
+
+    def get(self, path, params):
+        parts = path.strip("/").split("/")
+        if parts[0] == "discover":
+            media_type = parts[1]
+            date_key = "release_date" if media_type == "movie" else "first_air_date"
+            date_param = ingest.DISCOVER_DATE_PARAM[media_type]
+            gte, lte = params.get(f"{date_param}.gte"), params.get(f"{date_param}.lte")
+            hits = [
+                {"id": d["id"]}
+                for (mt, _), d in sorted(self.titles.items())
+                if mt == media_type
+                and d["original_language"] == params["with_original_language"]
+                and (not gte or (d[date_key] and d[date_key] >= gte))
+                and (not lte or (d[date_key] and d[date_key] <= lte))
+            ]
+            page = params["page"]
+            return {
+                "results": hits[(page - 1) * 20 : page * 20],
+                "total_results": len(hits),
+                "total_pages": max(1, -(-len(hits) // 20)),
+            }
+        media_type, tmdb_id = parts[0], int(parts[1])
+        details = self.titles.get((media_type, tmdb_id))
+        return details or {"success": False, "status_code": 34}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    tmdb = FakeTmdb()
+    db_path = str(tmp_path / "test.db")
+    imdb = {}
+    monkeypatch.setattr(ingest, "tmdb_get", tmdb.get)
+    monkeypatch.setattr(ingest, "fetch_imdb_ratings", lambda: imdb)
+    monkeypatch.setattr(ingest, "connect", lambda: libsql.connect(db_path))
+    monkeypatch.setattr(ingest, "MDBLIST_KEY", None)
+    monkeypatch.setattr(ingest, "CANDIDATE_CAP_PER_COMBO", None)
+    monkeypatch.setattr(ingest.time, "sleep", lambda _s: None)
+
+    def run(mode, sweep="0", **settings):
+        monkeypatch.setattr(ingest, "INGEST_MODE", mode)
+        monkeypatch.setattr(ingest, "SWEEP", sweep)
+        for name, value in settings.items():
+            monkeypatch.setattr(ingest, name, value)
+        ingest.main()
+        con = libsql.connect(db_path)
+        rows = con.execute(
+            "SELECT tconst, average_rating, num_votes, last_enriched, tmdb_id "
+            "FROM titles ORDER BY tconst"
+        ).fetchall()
+        con.close()
+        return {r[0]: r[1:] for r in rows}
+
+    return tmdb, imdb, run
+
+
+def test_full_then_daily(env):
+    tmdb, imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    tmdb.add("movie", 2, "ta", OLD, "tt002")
+    tmdb.add("tv", 3, "hi", OLD, "tt003")
+    tmdb.add("movie", 4, "en", OLD, "tt004")  # other language: never ingested
+    imdb.update({"tt001": (8.0, 100), "tt002": (6.0, 50)})
+
+    titles = run("full")
+    assert set(titles) == {"tt001", "tt002", "tt003"}
+    assert titles["tt001"][:2] == (8.0, 100)
+    assert titles["tt001"][3] == 1  # tmdb_id stored
+
+    # Next day: IMDb votes move, a new release appears, refresh 1 stale title.
+    imdb["tt001"] = (8.2, 180)
+    tmdb.add("movie", 5, "ml", RECENT, "tt005")
+    titles = run("daily", DAILY_REFRESH=1)
+    assert titles["tt001"][:2] == (8.2, 180)  # IMDb applied without re-enriching
+    assert "tt005" in titles  # new release found by the recent window
+
+
+def test_daily_requires_full_first(env):
+    _tmdb, _imdb, run = env
+    con_path = ingest.connect()
+    con_path.execute("CREATE TABLE titles (tconst TEXT PRIMARY KEY)")
+    con_path.commit()
+    with pytest.raises(SystemExit):
+        run("daily")
+
+
+def test_stalest_refresh_rotates(env):
+    tmdb, _imdb, run = env
+    for i in range(1, 5):
+        tmdb.add("movie", i, "ml", OLD, f"tt00{i}")
+    run("full")
+    # Backdate everything so the rotation has an order to follow.
+    con = ingest.connect()
+    con.execute("UPDATE titles SET last_enriched = 1")
+    con.commit()
+    titles = run("daily", DAILY_REFRESH=2)
+    refreshed = sorted(t for t, v in titles.items() if v[2] != 1)
+    assert refreshed == ["tt001", "tt002"]  # ties broken by tconst
+    titles = run("daily", DAILY_REFRESH=2)
+    assert all(v[2] != 1 for v in titles.values())  # the other two next run
+
+
+def test_sweep_adds_old_titles_and_verifies_unseen(env):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    tmdb.add("movie", 2, "ml", OLD, "tt002")
+    tmdb.add("movie", 3, "ml", OLD, "tt003")
+    run("full")
+
+    tmdb.add("movie", 9, "ml", "1987-01-01", "tt009")  # old film newly on TMDB
+    del tmdb.titles[("movie", 2)]  # deleted from TMDB
+    tmdb.titles[("movie", 3)]["original_language"] = "te"  # language corrected
+    titles = run("daily", sweep="1", DAILY_REFRESH=0)
+    assert set(titles) == {"tt001", "tt009"}
+
+
+def test_sweep_keeps_unseen_title_that_still_exists(env, monkeypatch):
+    tmdb, _imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    tmdb.add("movie", 2, "ml", None, "tt002")  # undated
+    run("full")
+    # Force date-splitting so the undated title is unreachable by discovery.
+    monkeypatch.setattr(ingest, "DISCOVER_RESULT_CAP", 1)
+    titles = run("daily", sweep="1", DAILY_REFRESH=0)
+    assert set(titles) == {"tt001", "tt002"}
+
+
+def test_discover_splits_past_cap(env, monkeypatch):
+    tmdb, _imdb, _run = env
+    for i in range(1, 8):
+        tmdb.add("movie", i, "hi", f"20{10 + i}-01-01", f"tt{i:03}")
+    monkeypatch.setattr(ingest, "DISCOVER_RESULT_CAP", 3)
+    ids = sorted(r["id"] for r in ingest.discover("movie", "hi"))
+    assert ids == list(range(1, 8))
+
+
+def test_votes_history_snapshot(env):
+    tmdb, imdb, run = env
+    tmdb.add("movie", 1, "ml", OLD, "tt001")
+    imdb["tt001"] = (8.0, 100)
+    run("full")
+    con = ingest.connect()
+    rows = con.execute(
+        "SELECT tconst, snapshot_date, num_votes FROM votes_history"
+    ).fetchall()
+    assert rows == [("tt001", TODAY.toordinal(), 100)]

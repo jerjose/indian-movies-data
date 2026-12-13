@@ -273,7 +273,7 @@ def test_title_row_field_count_matches_insert_placeholders():
     # SCHEMA/the INSERT statement in main() both assume this many columns
     # in this order -- if TitleRow's fields ever drift from that, this
     # catches it instead of a silent column-misalignment at write time.
-    assert len(ingest.TitleRow._fields) == 23
+    assert len(ingest.TitleRow._fields) == 25
 
 
 # -- MDBList external ratings -------------------------------------------------

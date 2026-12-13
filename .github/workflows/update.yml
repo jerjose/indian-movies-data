@@ -5,10 +5,16 @@ on:
     - cron: "0 2 * * *"  # 2:00 AM UTC daily, buffer past IMDb's observed ~00:30 UTC refresh
   workflow_dispatch:
     inputs:
-      candidate_cap:
-        description: "Per (type,language) candidate cap; 0 = no cap (full superset)"
-        required: false
-        default: "10"
+      mode:
+        description: "daily = incremental update; full = rebuild everything (~27k TMDB requests)"
+        type: choice
+        options: [daily, full]
+        default: daily
+      sweep:
+        description: "Daily only: full discovery sweep (auto = Sundays)"
+        type: choice
+        options: [auto, "1", "0"]
+        default: auto
 
 jobs:
   update:
@@ -29,7 +35,10 @@ jobs:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           MDBLIST_KEY: ${{ secrets.MDBLIST_KEY }}
-          # scheduled (cron) runs have no input -> defaults to "0" (no cap,
-          # full superset); manual workflow_dispatch runs can override
-          CANDIDATE_CAP_PER_COMBO: ${{ github.event.inputs.candidate_cap || '0' }}
+          # Scheduled runs have no inputs -> daily with automatic Sunday sweep.
+          INGEST_MODE: ${{ github.event.inputs.mode || 'daily' }}
+          SWEEP: ${{ github.event.inputs.sweep || 'auto' }}
+          # No cap in CI; the script's own default (10) is only a safety net
+          # for local runs.
+          CANDIDATE_CAP_PER_COMBO: "0"
         run: python3 scripts/ingest.py
