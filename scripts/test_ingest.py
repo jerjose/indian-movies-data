@@ -275,7 +275,7 @@ def test_title_row_field_count_matches_insert_placeholders():
     # SCHEMA/the INSERT statement in main() both assume this many columns
     # in this order -- if TitleRow's fields ever drift from that, this
     # catches it instead of a silent column-misalignment at write time.
-    assert len(ingest.TitleRow._fields) == 28
+    assert len(ingest.TitleRow._fields) == 29
 
 
 # -- MDBList external ratings -------------------------------------------------
@@ -372,3 +372,17 @@ def test_earliest_digital_release_date_any_country():
     }
     assert ingest.earliest_digital_release_date(details) == "2026-02-10"
     assert ingest.earliest_digital_release_date({}) is None
+
+
+def test_latest_season_date_skips_specials_and_future_seasons():
+    details = {
+        "seasons": [
+            {"season_number": 0, "air_date": "2026-05-30"},
+            {"season_number": 1, "air_date": "2024-01-01"},
+            {"season_number": 2, "air_date": "2026-03-01"},
+            {"season_number": 3, "air_date": "2026-09-01"},
+            {"season_number": 4, "air_date": None},
+        ]
+    }
+    assert ingest.latest_season_date(details, "2026-06-01") == "2026-03-01"
+    assert ingest.latest_season_date({}, "2026-06-01") is None

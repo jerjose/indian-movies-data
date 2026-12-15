@@ -79,6 +79,11 @@ SWEEP = os.environ.get("SWEEP", "auto")
 SWEEP_WEEKDAY = 6  # Sunday (date.weekday(): Monday = 0)
 RECENT_WINDOW_DAYS = int(os.environ.get("RECENT_WINDOW_DAYS", "90"))
 DAILY_REFRESH = int(os.environ.get("DAILY_REFRESH", "2500"))
+# Daily runs also refresh every series with an episode aired in this
+# window, so a new season of an older show is seen the next day (the
+# release-date window only covers a series' first air date). Matches the
+# addon's New OTT Releases window.
+AIRING_WINDOW_DAYS = 45
 # TMDB titles with no IMDb id can't become rows (tconst is the key), so
 # without a memory of them every sweep would re-fetch all ~4,700 as "new".
 # Each is re-checked this many days after its last check, plus a spread
@@ -187,8 +192,10 @@ CREATE TABLE titles_staging (
     digital_first_seen INTEGER,  -- date.toordinal() of the check where
                                  -- digital_anywhere went 0 -> 1; NULL if it was
                                  -- already digital when first checked
-    digital_release_date TEXT    -- earliest TMDB digital/physical release date,
+    digital_release_date TEXT,   -- earliest TMDB digital/physical release date,
                                  -- any country (movies; may be in the future)
+    latest_season_date TEXT      -- series: air date of the newest season that
+                                 -- has started (specials excluded)
 );
 """
 
@@ -270,13 +277,13 @@ def fetch_external_ratings(title_types):
     return results
 
 
-def discover_page(media_type, language, page, gte=None, lte=None):
+def discover_page(media_type, language, page, gte=None, lte=None, date_param=None):
     params = {
         "with_original_language": language,
         "page": page,
         "include_adult": "true",
     }
-    date_param = DISCOVER_DATE_PARAM[media_type]
+    date_param = date_param or DISCOVER_DATE_PARAM[media_type]
     if gte:
         params[f"{date_param}.gte"] = gte.isoformat()
     if lte:
@@ -292,14 +299,16 @@ def split_date_range(gte, lte):
     return (gte, mid), (mid + timedelta(days=1), lte)
 
 
-def page_through(media_type, language, first, gte=None, lte=None):
+def page_through(media_type, language, first, gte=None, lte=None, date_param=None):
     """All results of a query whose page 1 is already fetched, up to
     TMDB's 500-page limit."""
     results = list(first.get("results", []))
     total_pages = min(first.get("total_pages", 1), DISCOVER_RESULT_CAP // 20)
     for page in range(2, total_pages + 1):
         results.extend(
-            discover_page(media_type, language, page, gte, lte).get("results", [])
+            discover_page(media_type, language, page, gte, lte, date_param).get(
+                "results", []
+            )
         )
         time.sleep(0.2)
     return results
@@ -357,6 +366,17 @@ def discover_keys(gte=None, lte=None):
     return keys
 
 
+def airing_series_keys(gte, lte):
+    """Series with any episode aired in [gte, lte] (TMDB's air_date filter),
+    for every language. A few dozen titles, so no date splitting needed."""
+    keys = set()
+    for lang in LANGUAGES:
+        first = discover_page("tv", lang, 1, gte, lte, "air_date")
+        results = page_through("tv", lang, first, gte, lte, "air_date")
+        keys.update((r["id"], "tv", lang) for r in results)
+    return keys
+
+
 def enrich(key):
     """TMDB details for one (tmdb_id, media_type, language), or None."""
     tmdb_id, media_type, _language = key
@@ -383,6 +403,18 @@ def earliest_digital_release_date(details):
         if rd.get("type") in (4, 5) and rd.get("release_date")
     ]
     return min(dates) if dates else None
+
+
+def latest_season_date(details, today):
+    """Air date of the newest season that has started by today, as
+    YYYY-MM-DD, or None. Season 0 (specials) is ignored; movies have no
+    seasons."""
+    dates = [
+        s["air_date"]
+        for s in details.get("seasons") or []
+        if s.get("season_number") and s.get("air_date") and s["air_date"] <= today
+    ]
+    return max(dates, default=None)
 
 
 WATCH_MONETIZATION_TYPES = ("flatrate", "free", "ads", "rent", "buy")
@@ -471,6 +503,7 @@ TitleRow = namedtuple(
         "digital_anywhere",
         "digital_first_seen",
         "digital_release_date",
+        "latest_season_date",
     ],
 )
 
@@ -519,6 +552,7 @@ def build_row(details, media_type, language, ratings, today):
         # date for when that happened.
         digital_first_seen=None,
         digital_release_date=digital_date,
+        latest_season_date=latest_season_date(details, today),
     )
 
 
@@ -858,6 +892,14 @@ def main():
                 file=sys.stderr,
             )
             recent = discover_keys(today - timedelta(days=RECENT_WINDOW_DAYS), today)
+            airing = airing_series_keys(
+                today - timedelta(days=AIRING_WINDOW_DAYS), today
+            )
+            print(
+                f"  series aired in the last {AIRING_WINDOW_DAYS} days: {len(airing)}",
+                file=sys.stderr,
+            )
+            recent |= airing
             swept = set()
             if sweep:
                 print("Sweep: discovering all titles...", file=sys.stderr)

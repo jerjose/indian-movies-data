@@ -56,15 +56,18 @@ class FakeTmdb:
         if parts[0] == "discover":
             media_type = parts[1]
             date_key = "release_date" if media_type == "movie" else "first_air_date"
-            date_param = ingest.DISCOVER_DATE_PARAM[media_type]
+            if "air_date.gte" in params:  # any episode aired in range
+                date_key, date_param = "last_air_date", "air_date"
+            else:
+                date_param = ingest.DISCOVER_DATE_PARAM[media_type]
             gte, lte = params.get(f"{date_param}.gte"), params.get(f"{date_param}.lte")
             hits = [
-                {"id": d["id"], date_key: d[date_key] or ""}
+                {"id": d["id"], date_key: d.get(date_key) or ""}
                 for (mt, _), d in sorted(self.titles.items())
                 if mt == media_type
                 and d["original_language"] == params["with_original_language"]
-                and (not gte or (d[date_key] and d[date_key] >= gte))
-                and (not lte or (d[date_key] and d[date_key] <= lte))
+                and (not gte or (d.get(date_key) and d[date_key] >= gte))
+                and (not lte or (d.get(date_key) and d[date_key] <= lte))
             ]
             page = params["page"]
             return {
@@ -307,3 +310,26 @@ def test_discover_split_still_reaches_undated_titles(env, monkeypatch):
     monkeypatch.setattr(ingest, "DISCOVER_RESULT_CAP", 3)
     ids = sorted(r["id"] for r in ingest.discover("movie", "hi"))
     assert ids == [*range(1, 8), 50]
+
+
+def test_daily_refreshes_airing_series_and_records_new_season(env):
+    tmdb, _imdb, run = env
+    tmdb.add(
+        "tv", 7, "ml", OLD, "tt007", seasons=[{"season_number": 1, "air_date": OLD}]
+    )
+    run("full")
+    # A new season starts on an old show: only the airing query can see it.
+    tmdb.titles[("tv", 7)].update(
+        last_air_date=RECENT,
+        seasons=[
+            {"season_number": 0, "air_date": TODAY.isoformat()},
+            {"season_number": 1, "air_date": OLD},
+            {"season_number": 2, "air_date": RECENT},
+        ],
+    )
+    run("daily", DAILY_REFRESH=0)
+    con = ingest.connect()
+    got = con.execute(
+        "SELECT latest_season_date FROM titles WHERE tconst = 'tt007'"
+    ).fetchone()[0]
+    assert got == RECENT
