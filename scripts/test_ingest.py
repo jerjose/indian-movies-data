@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import ingest
 
 
-def test_has_digital_release_date_true_for_in_digital_release():
+def test_digital_release_date_true_for_in_digital_release():
     details = {
         "release_dates": {
             "results": [
@@ -31,10 +31,10 @@ def test_has_digital_release_date_true_for_in_digital_release():
             ]
         }
     }
-    assert ingest.has_digital_release_date(details, "2026-06-01") is True
+    assert ingest.earliest_digital_release_date(details) <= "2026-06-01"
 
 
-def test_has_digital_release_date_true_for_physical_release():
+def test_digital_release_date_true_for_physical_release():
     details = {
         "release_dates": {
             "results": [
@@ -47,10 +47,10 @@ def test_has_digital_release_date_true_for_physical_release():
             ]
         }
     }
-    assert ingest.has_digital_release_date(details, "2026-06-01") is True
+    assert ingest.earliest_digital_release_date(details) <= "2026-06-01"
 
 
-def test_has_digital_release_date_any_country():
+def test_digital_release_date_any_country():
     details = {
         "release_dates": {
             "results": [
@@ -63,10 +63,10 @@ def test_has_digital_release_date_any_country():
             ]
         }
     }
-    assert ingest.has_digital_release_date(details, "2026-06-01") is True
+    assert ingest.earliest_digital_release_date(details) <= "2026-06-01"
 
 
-def test_has_digital_release_date_false_for_wrong_release_type():
+def test_digital_release_date_false_for_wrong_release_type():
     # type 3 is theatrical, not digital/physical
     details = {
         "release_dates": {
@@ -80,10 +80,10 @@ def test_has_digital_release_date_false_for_wrong_release_type():
             ]
         }
     }
-    assert ingest.has_digital_release_date(details, "2026-06-01") is False
+    assert (ingest.earliest_digital_release_date(details) or "9999") > "2026-06-01"
 
 
-def test_has_digital_release_date_false_if_release_date_in_future():
+def test_digital_release_date_false_if_release_date_in_future():
     details = {
         "release_dates": {
             "results": [
@@ -96,11 +96,11 @@ def test_has_digital_release_date_false_if_release_date_in_future():
             ]
         }
     }
-    assert ingest.has_digital_release_date(details, "2026-06-01") is False
+    assert (ingest.earliest_digital_release_date(details) or "9999") > "2026-06-01"
 
 
-def test_has_digital_release_date_false_for_no_release_dates():
-    assert ingest.has_digital_release_date({}, "2026-06-01") is False
+def test_digital_release_date_false_for_no_release_dates():
+    assert (ingest.earliest_digital_release_date({}) or "9999") > "2026-06-01"
 
 
 def test_extract_cast_names_top_5_only():
@@ -265,6 +265,8 @@ def test_build_row_ott_flag_only_for_movies():
     movie_row = ingest.build_row(details, "movie", "ml", {}, "2026-06-01")
     assert movie_row.ott_released_in_india == 1
 
+    # Series details never carry release_dates (not requested).
+    del details["release_dates"]
     series_row = ingest.build_row(details, "tv", "ml", {}, "2026-06-01")
     assert series_row.ott_released_in_india == 0
 
@@ -301,9 +303,6 @@ def test_parse_mdblist_item_none_without_imdb_id_or_scores():
     )
 
 
-Row = ingest.namedtuple("Row", ["tconst", "title_type"])
-
-
 def test_fetch_external_ratings_batches_by_kind(monkeypatch):
     calls = []
 
@@ -313,15 +312,9 @@ def test_fetch_external_ratings_batches_by_kind(monkeypatch):
 
     monkeypatch.setattr(ingest, "mdblist_batch", fake_batch)
     monkeypatch.setattr(ingest, "MDBLIST_BATCH_SIZE", 2)
-    rows = [
-        Row("tt1", "movie"),
-        Row("tt2", "movie"),
-        Row("tt3", "movie"),
-        Row("tt4", "series"),
-    ]
-    results, requests_made = ingest.fetch_external_ratings(rows)
+    rows = {"tt1": "movie", "tt2": "movie", "tt3": "movie", "tt4": "series"}
+    results = ingest.fetch_external_ratings(rows)
     assert calls == [("movie", ["tt1", "tt2"]), ("movie", ["tt3"]), ("show", ["tt4"])]
-    assert requests_made == 3
     assert [r[0] for r in results] == ["tt1", "tt2", "tt3", "tt4"]
 
 
@@ -333,14 +326,8 @@ def test_fetch_external_ratings_stops_on_http_error(monkeypatch):
 
     monkeypatch.setattr(ingest, "mdblist_batch", fake_batch)
     monkeypatch.setattr(ingest, "MDBLIST_BATCH_SIZE", 2)
-    rows = [
-        Row("tt1", "movie"),
-        Row("tt2", "movie"),
-        Row("tt3", "movie"),
-        Row("tt4", "series"),
-    ]
-    results, requests_made = ingest.fetch_external_ratings(rows)
-    assert requests_made == 1
+    rows = {"tt1": "movie", "tt2": "movie", "tt3": "movie", "tt4": "series"}
+    results = ingest.fetch_external_ratings(rows)
     assert [r[0] for r in results] == ["tt1", "tt2"]
 
 

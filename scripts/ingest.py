@@ -71,19 +71,8 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 LANGUAGES = ("ml", "ta", "hi")
 MEDIA_TYPES = ("movie", "tv")
 CONCURRENT_BATCH_SIZE = 8
-# The scheduled GitHub Actions workflow always sets this explicitly (0 =
-# no cap, full superset, for the daily cron; a workflow_dispatch input can
-# override for a cheap test run). The "10" here is only a safety default
-# for running this script locally without setting the env var at all.
-CANDIDATE_CAP_PER_COMBO = int(os.environ.get("CANDIDATE_CAP_PER_COMBO", "10")) or None
 IMDB_RATINGS_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz"
 
-# Run modes. "full" rebuilds the titles table from a complete discovery +
-# enrichment pass (first run, or recovery). "daily" updates in place:
-# IMDb ratings for every title, new and recent releases, the
-# DAILY_REFRESH titles refreshed longest ago, and -- on sweep days -- a
-# complete discovery pass to find old titles newly added to TMDB and
-# titles that have disappeared from it.
 INGEST_MODE = os.environ.get("INGEST_MODE", "daily")
 # "auto" sweeps on SWEEP_WEEKDAY; "1" / "0" force it on / off.
 SWEEP = os.environ.get("SWEEP", "auto")
@@ -125,6 +114,7 @@ TMDB_NOT_FOUND = 34
 # movies hit this cap and silently lost everything past 10,000.
 DISCOVER_RESULT_CAP = 10000
 DISCOVER_DATE_PARAM = {"movie": "primary_release_date", "tv": "first_air_date"}
+RESULT_DATE_FIELD = {"movie": "release_date", "tv": "first_air_date"}
 DISCOVER_DATE_MIN = date(1870, 1, 1)
 TITLE_TYPE = {"movie": "movie", "tv": "series"}
 MEDIA_TYPE = {v: k for k, v in TITLE_TYPE.items()}
@@ -141,8 +131,8 @@ def count_request(service):
 
 # MDBList aggregates other sites' ratings by IMDb id. One batch request
 # takes up to 200 ids and counts as a single request against the account's
-# daily quota (1,000/day on the free plan, shared with anything else that
-# uses the same account), so the full ~17k-title refresh costs ~86/day.
+# daily quota (1,000/day on the free plan), so refreshing all ~20k
+# titles costs ~103/day.
 MDBLIST_URL = "https://api.mdblist.com/imdb/{kind}"
 MDBLIST_BATCH_SIZE = 200
 MDBLIST_KIND = {"movie": "movie", "series": "show"}
@@ -258,34 +248,26 @@ def mdblist_batch(kind, tconsts):
         return json.loads(resp.read())
 
 
-def fetch_external_ratings(rows):
-    """Batch-fetch MDBList ratings for every row. Stops at the first failed
-    request (quota exhausted, outage) and returns what it has -- the
-    remaining titles keep their previously stored ratings. Errors print
-    only the HTTP status, never the URL (it carries the API key).
+def fetch_external_ratings(title_types):
+    """Batch-fetch MDBList ratings for {tconst: title_type}. Stops at the
+    first failed request (quota exhausted, outage) and returns what it
+    has -- the remaining titles keep their previously stored ratings.
+    Errors print only the HTTP status, never the URL (it carries the key).
     """
     results = []
-    requests_made = 0
     for title_type, kind in MDBLIST_KIND.items():
-        tconsts = [r.tconst for r in rows if r.title_type == title_type]
+        tconsts = [t for t, tt in title_types.items() if tt == title_type]
         for i in range(0, len(tconsts), MDBLIST_BATCH_SIZE):
             try:
                 items = mdblist_batch(kind, tconsts[i : i + MDBLIST_BATCH_SIZE])
-            except urllib.error.HTTPError as e:
-                print(f"  MDBList HTTP {e.code}, stopping early", file=sys.stderr)
-                return results, requests_made
+                if not isinstance(items, list):
+                    raise ValueError("error object")
             except (urllib.error.URLError, TimeoutError, ValueError) as e:
-                print(f"  MDBList {type(e).__name__}, stopping early", file=sys.stderr)
-                return results, requests_made
-            requests_made += 1
-            if not isinstance(items, list):
-                print(
-                    "  MDBList returned an error object, stopping early",
-                    file=sys.stderr,
-                )
-                return results, requests_made
+                reason = getattr(e, "code", None) or type(e).__name__
+                print(f"  MDBList {reason}, stopping early", file=sys.stderr)
+                return results
             results.extend(p for p in map(parse_mdblist_item, items) if p)
-    return results, requests_made
+    return results
 
 
 def discover_page(media_type, language, page, gte=None, lte=None):
@@ -310,23 +292,16 @@ def split_date_range(gte, lte):
     return (gte, mid), (mid + timedelta(days=1), lte)
 
 
-RESULT_DATE_FIELD = {"movie": "release_date", "tv": "first_air_date"}
-
-
 def page_through(media_type, language, first, gte=None, lte=None):
     """All results of a query whose page 1 is already fetched, up to
     TMDB's 500-page limit."""
     results = list(first.get("results", []))
     total_pages = min(first.get("total_pages", 1), DISCOVER_RESULT_CAP // 20)
     for page in range(2, total_pages + 1):
-        if CANDIDATE_CAP_PER_COMBO and len(results) >= CANDIDATE_CAP_PER_COMBO:
-            break
         results.extend(
             discover_page(media_type, language, page, gte, lte).get("results", [])
         )
         time.sleep(0.2)
-    if CANDIDATE_CAP_PER_COMBO:
-        results = results[:CANDIDATE_CAP_PER_COMBO]
     return results
 
 
@@ -382,39 +357,25 @@ def discover_keys(gte=None, lte=None):
     return keys
 
 
-def enrich(args):
-    tmdb_id, media_type, language = args
-    # credits + videos cost nothing extra -- same single call via
-    # append_to_response, just a longer comma list.
+def enrich(key):
+    """TMDB details for one (tmdb_id, media_type, language), or None."""
+    tmdb_id, media_type, _language = key
+    # Everything rides on the one details call via append_to_response.
     append = "external_ids,credits,videos,watch/providers"
     if media_type == "movie":
         append += ",release_dates"
     try:
-        data = tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": append})
-        return data, media_type, language
+        return tmdb_get(f"/{media_type}/{tmdb_id}", {"append_to_response": append})
     except Exception as e:
         print(f"  enrich error for {media_type}/{tmdb_id}: {e}", file=sys.stderr)
-        return None, media_type, language
-
-
-def has_digital_release_date(details, today):
-    """True if any country's TMDB release dates include a digital (4) or
-    physical (5) release on or before today. Any country, not just India:
-    a digital release anywhere means HD copies exist.
-    """
-    for country in (details.get("release_dates") or {}).get("results", []):
-        for rd in country.get("release_dates", []):
-            if (
-                rd.get("type") in (4, 5)
-                and (rd.get("release_date") or "9999")[:10] <= today
-            ):
-                return True
-    return False
+        return None
 
 
 def earliest_digital_release_date(details):
     """Earliest TMDB digital (4) or physical (5) release date in any
-    country, as YYYY-MM-DD, or None. May be in the future (announced)."""
+    country, as YYYY-MM-DD, or None. May be in the future (announced).
+    Any country, not just India: a digital release anywhere means HD
+    copies exist. Series details carry no release_dates, so None."""
     dates = [
         rd["release_date"][:10]
         for country in (details.get("release_dates") or {}).get("results", [])
@@ -478,11 +439,7 @@ def extract_trailer_key(details):
     return None
 
 
-# Named fields instead of a plain tuple -- main() needs num_votes and
-# tmdb_vote_count again later (for votes_history), and reaching back into
-# a 23-element positional tuple by raw index (r[13], r[16]) would silently
-# break if this tuple's field order ever changed. Same column order as
-# SCHEMA/the INSERT statement below, but now with names to anchor it.
+# Same column order as SCHEMA.
 TitleRow = namedtuple(
     "TitleRow",
     [
@@ -528,9 +485,11 @@ def build_row(details, media_type, language, ratings, today):
         episode_runtimes = details.get("episode_run_time") or []
         runtime = episode_runtimes[0] if episode_runtimes else None
     release_date = details.get("release_date") or details.get("first_air_date") or None
+    digital_date = earliest_digital_release_date(details)
+    # Series-only fields are simply absent from movie details, and vice versa.
     return TitleRow(
         tconst=imdb_id,
-        title_type="movie" if media_type == "movie" else "series",
+        title_type=TITLE_TYPE[media_type],
         language=language,
         name=details.get("title") or details.get("name"),
         original_name=details.get("original_title") or details.get("original_name"),
@@ -543,23 +502,15 @@ def build_row(details, media_type, language, ratings, today):
         backdrop_path=details.get("backdrop_path"),
         average_rating=rating[0] if rating else None,
         num_votes=rating[1] if rating else None,
-        ott_released_in_india=(
-            int(has_digital_release_date(details, today))
-            if media_type == "movie"
-            else 0
-        ),
+        ott_released_in_india=int(digital_date is not None and digital_date <= today),
         tmdb_rating=details.get("vote_average"),
         tmdb_vote_count=details.get("vote_count"),
         tagline=details.get("tagline") or None,
         cast_names=extract_cast_names(details),
         directors=extract_directors(details, media_type),
         trailer_key=extract_trailer_key(details),
-        number_of_seasons=details.get("number_of_seasons")
-        if media_type != "movie"
-        else None,
-        number_of_episodes=details.get("number_of_episodes")
-        if media_type != "movie"
-        else None,
+        number_of_seasons=details.get("number_of_seasons"),
+        number_of_episodes=details.get("number_of_episodes"),
         tmdb_id=details.get("id"),
         last_enriched=date.fromisoformat(today).toordinal(),
         digital_anywhere=int(has_watch_providers(details)),
@@ -567,9 +518,7 @@ def build_row(details, media_type, language, ratings, today):
         # STICKY_UPDATES): a title already digital when first seen gives no
         # date for when that happened.
         digital_first_seen=None,
-        digital_release_date=earliest_digital_release_date(details)
-        if media_type == "movie"
-        else None,
+        digital_release_date=digital_date,
     )
 
 
@@ -592,16 +541,6 @@ def pick_stalest(titles, exclude_keys, n):
     candidates = [t for t in titles if db_key(t) not in exclude_keys]
     candidates.sort(key=lambda t: (t.last_enriched or 0, t.tconst))
     return candidates[:n]
-
-
-def sweep_unseen(titles, seen_keys):
-    """Keys of titles the sweep's discovery didn't return. Not deleted on
-    that alone: discovery can't reach some titles that still exist (e.g.
-    undated ones in a combo that had to be split by date). They're
-    fetched directly instead, and deleted only if TMDB says they're gone
-    or their language changed.
-    """
-    return {db_key(t) for t in titles if db_key(t) not in seen_keys}
 
 
 CHUNK_SIZE = 1000
@@ -655,9 +594,6 @@ def read_db_state(today_ordinal):
     """(titles we have, keys of no-IMDb-id titles not yet due a recheck)."""
     con = connect()
     try:
-        columns = {r[1] for r in con.execute("PRAGMA table_info(titles)").fetchall()}
-        if "tmdb_id" not in columns:
-            sys.exit("titles has no tmdb_id column -- run once with INGEST_MODE=full")
         rows = con.execute(
             "SELECT tconst, tmdb_id, title_type, language, last_enriched FROM titles"
         ).fetchall()
@@ -691,14 +627,13 @@ def enrich_all(keys, ratings, today_str, stage_times):
     print(f"Enriching {len(keys)} titles...", file=sys.stderr)
     rows, gone, unmatched, failed = [], [], [], 0
     with ThreadPoolExecutor(max_workers=CONCURRENT_BATCH_SIZE) as pool:
-        for i, (key, (details, media_type, language)) in enumerate(
-            zip(keys, pool.map(enrich, keys))
-        ):
+        for i, (key, details) in enumerate(zip(keys, pool.map(enrich, keys))):
+            _tmdb_id, media_type, language = key
             if details is None:
                 failed += 1
-            elif details.get("status_code") == TMDB_NOT_FOUND:
-                gone.append(key)
-            elif details.get("original_language") not in (None, language):
+            elif details.get("status_code") == TMDB_NOT_FOUND or details.get(
+                "original_language"
+            ) not in (None, language):
                 gone.append(key)
             else:
                 row = build_row(details, media_type, language, ratings, today_str)
@@ -751,11 +686,6 @@ def add_missing_columns(con):
     for column, col_type in schema_column_types().items():
         if column not in existing:
             con.execute(f"ALTER TABLE titles ADD COLUMN {column} {col_type}")
-    if "digital_release_date" not in existing:
-        # One-time, alongside that column: digital_first_seen used to be set
-        # on a title's first check, so every title already digital got the
-        # day tracking started. Only 0 -> 1 changes count now; clear those.
-        con.execute("UPDATE titles SET digital_first_seen = NULL")
 
 
 # Columns an upsert must not simply overwrite: being digital is sticky (a
@@ -782,8 +712,7 @@ def write_full(con, rows):
     con.execute(SCHEMA)
     chunked_insert(con, "INSERT INTO titles_staging", rows, len(TitleRow._fields))
     if table_columns(con, "titles"):
-        add_missing_columns(con)  # so the carry-over below sees migrated values
-    if {"digital_anywhere", "digital_first_seen"} <= table_columns(con, "titles"):
+        add_missing_columns(con)  # so the carry-over below can read them
         con.execute(
             """
             UPDATE titles_staging SET
@@ -939,7 +868,10 @@ def main():
             new = (recent - known.keys()) | (
                 swept - known.keys() - recent - unmatched_not_due
             )
-            unseen = sweep_unseen(db_titles, swept | recent) if sweep else set()
+            # Titles a sweep didn't find aren't deleted on that alone (some,
+            # like undated ones in a date-split combo, can't be discovered):
+            # they're fetched by id and removed only if TMDB says so.
+            unseen = known.keys() - swept - recent if sweep else set()
             stalest = pick_stalest(db_titles, recent | new | unseen, DAILY_REFRESH)
             to_enrich = recent | new | unseen | {db_key(t) for t in stalest}
         ratings = ratings_future.result()
@@ -959,10 +891,7 @@ def main():
     if MDBLIST_KEY:
         stage_start = time.monotonic()
         print("Fetching external ratings (MDBList)...", file=sys.stderr)
-        RatedTitle = namedtuple("RatedTitle", ["tconst", "title_type"])
-        external, _ = fetch_external_ratings(
-            [RatedTitle(t, tt) for t, tt in rated_titles.items()]
-        )
+        external = fetch_external_ratings(rated_titles)
         print(f"  {len(external)} titles rated", file=sys.stderr)
         stage_times["MDBList fetch"] = time.monotonic() - stage_start
     else:

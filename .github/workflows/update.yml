@@ -44,7 +44,4 @@ jobs:
           INGEST_MODE: ${{ github.event.inputs.mode || 'daily' }}
           SWEEP: ${{ github.event.inputs.sweep || 'auto' }}
           SKIP_IF_DONE_TODAY: ${{ github.event.schedule == '17 8 * * *' && '1' || '0' }}
-          # No cap in CI; the script's own default (10) is only a safety net
-          # for local runs.
-          CANDIDATE_CAP_PER_COMBO: "0"
         run: python3 scripts/ingest.py

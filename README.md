@@ -34,30 +34,30 @@ the data pipeline.
 GitHub Actions cron, `.github/workflows/update.yml`:
 
 ```
-0 2 * * *   # 2:00 AM UTC daily
+17 2 * * *   # 02:17 UTC daily (daily mode, Sunday sweep)
+17 8 * * *   # backup: exits at once if today's run already succeeded
 ```
 
-Picked with a buffer past IMDb's observed ~00:30 UTC dataset refresh time.
-Scheduled runs always use the full uncapped candidate set (no per-combo
-limit) — the cap is only for manual `workflow_dispatch` testing runs (see
-below).
+Past IMDb's observed ~00:30 UTC dataset refresh, and off the top of the
+hour, when GitHub's scheduler is most likely to delay or drop runs.
 
-## Running a manual test
+## Running manually
 
 Via the Actions tab, or:
 
 ```bash
-gh workflow run update.yml --repo jerjose/indian-movies-data -f candidate_cap=20
+gh workflow run update.yml --repo jerjose/indian-movies-data -f mode=daily -f sweep=0
+gh workflow run update.yml --repo jerjose/indian-movies-data -f mode=full
 ```
 
-`candidate_cap` limits candidates **per (media_type, language) combo** —
-useful for a fast end-to-end smoke test without waiting on the full ~20-30
-min uncapped run. `0` (the default for scheduled runs) means no cap.
+`daily` (~3k TMDB requests, ~3 min) updates in place; `full` (~27k requests,
+~20 min) rebuilds the titles table.
 
 ## Secrets (GitHub Actions)
 
 - `TMDB_KEY` — TMDB API key
 - `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` — same database the addon reads
+- `MDBLIST_KEY` — MDBList API key (optional; without it ratings aren't refreshed)
 
 ## Running locally
 
@@ -68,7 +68,7 @@ python3 -m venv .venv
 export TMDB_KEY="..."
 export TURSO_DATABASE_URL="libsql://..."
 export TURSO_AUTH_TOKEN="..."
-export CANDIDATE_CAP_PER_COMBO=20   # optional, omit/0 for full run
+export INGEST_MODE=daily   # or full
 
 .venv/bin/python3 scripts/ingest.py
 ```
@@ -77,7 +77,7 @@ export CANDIDATE_CAP_PER_COMBO=20   # optional, omit/0 for full run
 
 ```bash
 .venv/bin/pip install pytest
-.venv/bin/python3 -m pytest scripts/test_ingest.py -v
+.venv/bin/python3 -m pytest scripts/ -v
 ```
 
 Covers the pure data-shaping functions (`is_ott_released_in_india`,

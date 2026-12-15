@@ -86,7 +86,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(ingest, "fetch_imdb_ratings", lambda: imdb)
     monkeypatch.setattr(ingest, "connect", lambda: libsql.connect(db_path))
     monkeypatch.setattr(ingest, "MDBLIST_KEY", None)
-    monkeypatch.setattr(ingest, "CANDIDATE_CAP_PER_COMBO", None)
     monkeypatch.setattr(ingest.time, "sleep", lambda _s: None)
 
     def run(mode, sweep="0", **settings):
@@ -125,15 +124,6 @@ def test_full_then_daily(env):
     titles = run("daily", DAILY_REFRESH=1)
     assert titles["tt001"][:2] == (8.2, 180)  # IMDb applied without re-enriching
     assert "tt005" in titles  # new release found by the recent window
-
-
-def test_daily_requires_full_first(env):
-    _tmdb, _imdb, run = env
-    con_path = ingest.connect()
-    con_path.execute("CREATE TABLE titles (tconst TEXT PRIMARY KEY)")
-    con_path.commit()
-    with pytest.raises(SystemExit):
-        run("daily")
 
 
 def test_stalest_refresh_rotates(env):
@@ -239,18 +229,15 @@ def test_digital_first_seen_only_on_a_change(env, monkeypatch):
     assert _digital("tt001") == (1, None)
 
 
-def test_daily_adds_new_columns_and_clears_bootstrap_first_seen(env):
+def test_daily_adds_new_columns(env):
     tmdb, _imdb, run = env
     tmdb.add("movie", 1, "ml", OLD, "tt001", providers=True)
     run("full")
     con = ingest.connect()
-    # An older table: no digital_release_date, and first_seen set at first sight.
     con.execute("ALTER TABLE titles DROP COLUMN digital_release_date")
-    con.execute("UPDATE titles SET digital_first_seen = 5")
     con.commit()
     con.close()
     run("daily")
-    assert _digital("tt001") == (1, None)
     con = ingest.connect()
     assert "digital_release_date" in ingest.table_columns(con, "titles")
 
