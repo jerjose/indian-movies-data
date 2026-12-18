@@ -6,7 +6,9 @@ on:
     # top of the hour, when GitHub's scheduler is busiest and most likely
     # to delay or drop runs.
     - cron: "17 2 * * *"
-    # Backup: does nothing if the 02:17 run already succeeded today.
+    # Backup. Every scheduled run exits at once if a run already succeeded
+    # today (UTC): GitHub can delay either schedule by many hours, so they
+    # may fire in any order.
     - cron: "17 8 * * *"
   workflow_dispatch:
     inputs:
@@ -43,5 +45,5 @@ jobs:
           # Scheduled runs have no inputs -> daily with automatic Sunday sweep.
           INGEST_MODE: ${{ github.event.inputs.mode || 'daily' }}
           SWEEP: ${{ github.event.inputs.sweep || 'auto' }}
-          SKIP_IF_DONE_TODAY: ${{ github.event.schedule == '17 8 * * *' && '1' || '0' }}
+          SKIP_IF_DONE_TODAY: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: python3 scripts/ingest.py

@@ -100,9 +100,9 @@ CREATE TABLE IF NOT EXISTS unmatched_titles (
 ) WITHOUT ROWID
 """
 
-# Set by the workflow's backup schedule: exit at once if a run already
-# succeeded today, so the backup only does work when the main run was
-# dropped or failed.
+# Set for every scheduled run (not manual ones): exit at once if a run
+# already succeeded today, so a late or out-of-order schedule never
+# repeats the day's work.
 SKIP_IF_DONE_TODAY = os.environ.get("SKIP_IF_DONE_TODAY") == "1"
 RUNS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ingest_runs (
@@ -867,7 +867,7 @@ def main():
     print(f"mode={INGEST_MODE} sweep={sweep} date={today_str}", file=sys.stderr)
     if SKIP_IF_DONE_TODAY and already_ran_today(today.toordinal()):
         print(
-            "A run already succeeded today -- backup run not needed.", file=sys.stderr
+            "A run already succeeded today -- nothing to do.", file=sys.stderr
         )
         return
 

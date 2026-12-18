@@ -35,7 +35,9 @@ GitHub Actions cron, `.github/workflows/update.yml`:
 
 ```
 17 2 * * *   # 02:17 UTC daily (daily mode, Sunday sweep)
-17 8 * * *   # backup: exits at once if today's run already succeeded
+17 8 * * *   # backup
+# Either scheduled run exits at once if a run already succeeded today
+# (UTC); manual runs always go ahead.
 ```
 
 Past IMDb's observed ~00:30 UTC dataset refresh, and off the top of the
